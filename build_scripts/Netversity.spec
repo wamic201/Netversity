@@ -1,13 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
+# Netversity 7.5 build spec. Build from the build_scripts folder:
+#   ..\.venv\Scripts\python.exe -m PyInstaller --clean .\Netversity.spec
 
 a = Analysis(
     ['..\\Source\\Netversity.py'],
     pathex=[],
     binaries=[],
-    datas=[
-        ('..\\assets\\wifi_icon.png', '.'),
-        ('..\\assets\\ethernet_icon.png', '.'),
-    ],
+    datas=[],
     hiddenimports=[
         'matplotlib.backends.backend_tkagg',
     ],
@@ -38,6 +37,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['..\\assets\\icon.png'],
+    icon=['..\\assets\\icon.PNG'],
     uac_admin=True,
 )

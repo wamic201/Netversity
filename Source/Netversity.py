@@ -2,7 +2,7 @@
 # Based on the supplied Netversity.py; Python 3.10+ and Tkinter required.
 # Optional graphs: pip install matplotlib networkx pillow
 # Nmap must be installed separately for security scans.
-# Netversity_R5_3.py
+# Netversity_V7.py
 # Network Manager (Windows) - Full Suite
 # Features: 
 # - Unified Wired/Wireless Management
@@ -245,53 +245,6 @@ def wifi_interface_alias() -> Optional[str]:
     return m.group(1).strip() if m else None
  
  
- 
-def add_temp_profile_and_connect(ssid: str, password: str) -> bool:
-    safe_ssid = xml_escape(ssid)
-    safe_password = xml_escape(password)
-    xml = f'''<?xml version="1.0"?>
-<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
-  <name>{safe_ssid}</name>
-  <SSIDConfig><SSID><name>{safe_ssid}</name></SSID></SSIDConfig>
-  <connectionType>ESS</connectionType>
-  <connectionMode>manual</connectionMode>
-  <MSM>
-    <security>
-      <authEncryption>
-        <authentication>WPA2PSK</authentication>
-        <encryption>AES</encryption>
-        <useOneX>false</useOneX>
-      </authEncryption>
-      <sharedKey>
-        <keyType>passPhrase</keyType>
-        <protected>false</protected>
-        <keyMaterial>{safe_password}</keyMaterial>
-      </sharedKey>
-    </security>
-  </MSM>
-</WLANProfile>
-'''
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".xml", mode="w", encoding="utf-8") as f:
-        f.write(xml)
-        tmp_path = f.name
-    try:
-        code1, _, _ = run_cmd(f'netsh wlan add profile filename="{tmp_path}" user=current')
-        if code1 != 0: return False
-        code2, _, _ = run_cmd(f'netsh wlan connect name="{ssid}" ssid="{ssid}"')
-        return code2 == 0
-    finally:
-        try: os.remove(tmp_path)
-        except: pass
- 
-def connect(ssid: str, password: Optional[str] = None) -> bool:
-    profiles = list_saved_profiles()
-    if ssid in profiles: return connect_with_existing_profile(ssid)
-    code, _, _ = run_cmd(f'netsh wlan connect ssid="{ssid}" name="{ssid}"')
-    if code == 0: return True
-    if password: return add_temp_profile_and_connect(ssid, password)
-    return False
- 
- 
 def current_status() -> Dict[str, str]:
     code, out, _ = run_cmd('netsh wlan show interfaces')
     if code != 0: return {}
@@ -462,80 +415,344 @@ def _reverse_dns(ip):
     try: return socket.gethostbyaddr(ip)[0]
     except: return None
  
+# Discovery v7.2: bounded IPv4 probes; ARP is local-link evidence, not proof of services.
+def _discovery_mac(value):
+    value = str(value).replace('-', ':').upper()
+    if not re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}', value):
+        return None
+    octets = bytes.fromhex(value.replace(':', ''))
+    return value if any(octets) and not octets[0] & 1 else None
+
+def _discovery_arp_cache(source_ip, network):
+    """Filter arp output by numeric interface header, without localized labels."""
+    if not source_ip:
+        return {}
+    try:
+        proc = subprocess.run(['arp', '-a'], capture_output=True, text=True,
+                              errors='replace', timeout=3, creationflags=_NO_WINDOW_FLAGS)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    selected = False
+    entries = {}
+    for line in proc.stdout.splitlines():
+        header = re.search(r'(\d+\.\d+\.\d+\.\d+)\s+---\s+0x[0-9a-f]+', line, re.I)
+        if header:
+            selected = header.group(1) == source_ip
+            continue
+        entry = re.search(r'(\d+\.\d+\.\d+\.\d+)\s+([0-9a-f:-]{17})\s+', line, re.I)
+        if selected and entry:
+            try:
+                ip = ipaddress.IPv4Address(entry.group(1))
+                mac = _discovery_mac(entry.group(2))
+                if ip in network and ip not in (network.network_address, network.broadcast_address) and mac:
+                    entries[str(ip)] = mac
+            except ValueError:
+                pass
+    return entries
+
+class _DiscoveryAddress(ctypes.Union):
+    _fields_ = [('bytes', ctypes.c_ubyte * 28), ('align', ctypes.c_uint32)]
+
+class _DiscoveryNeighbor(ctypes.Structure):
+    _fields_ = [('address', _DiscoveryAddress), ('index', ctypes.c_uint32),
+                ('luid', ctypes.c_uint64), ('mac', ctypes.c_ubyte * 32),
+                ('length', ctypes.c_uint32), ('state', ctypes.c_uint32),
+                ('flags', ctypes.c_ubyte), ('reachable', ctypes.c_uint32)]
+
+def _discovery_interface_index(source_ip):
+    if not source_ip:
+        return None
+    try:
+        api = ctypes.windll.iphlpapi.GetIpAddrTable
+        api.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG), wintypes.BOOL]
+        api.restype = wintypes.DWORD
+        size = wintypes.ULONG(0)
+        api(None, ctypes.byref(size), False)
+        if not size.value or size.value > 1048576:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if api(buf, ctypes.byref(size), False):
+            return None
+        raw = buf.raw
+        count = int.from_bytes(raw[:4], 'little')
+        for offset in range(4, min(len(raw), 4+count*24), 24):
+            if raw[offset:offset+4] == socket.inet_aton(source_ip):
+                return int.from_bytes(raw[offset+4:offset+8], 'little')
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+def _discovery_send_arp(ip, source_ip, interface_index):
+    # ResolveIpNetEntry2 actively refreshes this one neighbor entry; no global cache flush.
+    if not interface_index:
+        return None
+    try:
+        row = _DiscoveryNeighbor()
+        row.address.bytes[0] = socket.AF_INET
+        row.address.bytes[4:8] = socket.inet_aton(ip)
+        row.index = interface_index
+        source = _DiscoveryAddress()
+        source.bytes[0] = socket.AF_INET
+        source.bytes[4:8] = socket.inet_aton(source_ip)
+        api = ctypes.windll.iphlpapi.ResolveIpNetEntry2
+        api.argtypes = [ctypes.POINTER(_DiscoveryNeighbor), ctypes.POINTER(_DiscoveryAddress)]
+        api.restype = wintypes.DWORD
+        if api(ctypes.byref(row), ctypes.byref(source)) == 0 and row.length == 6 and not row.flags & 2:
+            return _discovery_mac(':'.join('%02X' % b for b in row.mac[:6]))
+    except (OSError, AttributeError, ValueError):
+        pass
+    return None
+
+def _discovery_ping(ip, stop, milliseconds=650):
+    if stop.is_set():
+        return False, None
+    try:
+        proc = subprocess.Popen(['ping', '-4', '-n', '1', '-w', str(milliseconds), ip],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW_FLAGS)
+        try:
+            deadline = time.monotonic() + milliseconds / 1000 + 1.5
+            while not stop.is_set() and time.monotonic() < deadline:
+                try:
+                    stdout, _ = proc.communicate(timeout=0.1)
+                    # Windows can return zero for an unreachable reply; require echo TTL.
+                    ttl = re.search(rb'TTL[=:\s]+(\d+)', stdout, re.I)
+                    return bool(proc.returncode == 0 and ttl), int(ttl.group(1)) if ttl else None
+                except subprocess.TimeoutExpired:
+                    pass
+            return False, None
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    except OSError:
+        return False, None
+
+def _discovery_tcp(ip, source_ip, stop):
+    import errno
+    for port in (443, 80, 445, 22):
+        if stop.is_set():
+            break
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.4)
+                if source_ip:
+                    sock.bind((source_ip, 0))
+                code = sock.connect_ex((ip, port))
+                if code == 0:
+                    return 'TCP %d open' % port
+                if code in (errno.ECONNREFUSED, 10061):
+                    return 'TCP %d refused' % port
+        except OSError:
+            continue
+    return None
+
+def _discovery_name(ip, stop):
+    if stop.is_set():
+        return None
+    try:
+        address = str(ipaddress.IPv4Address(ip))
+        script = ("[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false); "
+                  "try { $r=[System.Net.Dns]::GetHostEntry('" + address + "'); "
+                  "$r.HostName | ConvertTo-Json -Compress } catch { exit 1 }")
+        executable = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'),
+                                  'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+        proc = subprocess.Popen([executable, '-NoProfile', '-NonInteractive', '-EncodedCommand',
+                                 base64.b64encode(script.encode('utf-16-le')).decode('ascii')],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                creationflags=_NO_WINDOW_FLAGS)
+        try:
+            deadline = time.monotonic() + 3
+            while not stop.is_set() and time.monotonic() < deadline:
+                try:
+                    stdout, _ = proc.communicate(timeout=.1)
+                    if proc.returncode: return None
+                    name = json.loads(stdout.decode('utf-8-sig'))
+                    return name.rstrip('.') if isinstance(name, str) and name and name.rstrip('.') != address else None
+                except subprocess.TimeoutExpired:
+                    pass
+            return None
+        finally:
+            if proc.poll() is None:
+                proc.kill(); proc.communicate()
+    except (OSError, ValueError):
+        return None
+
 class TopoEngine(threading.Thread):
-    def __init__(self, cidr, gateway, baseline=None, interval=30, out_q=None):
+    def __init__(self, cidr, gateway, baseline=None, interval=30, out_q=None,
+                 source_ip=None, source_mask=None, source_mac=None):
         super().__init__(daemon=True)
         self.cidr, self.gateway = cidr, gateway
         self.baseline = baseline or {}
         self.interval = max(10, int(interval))
-        self.out_q = out_q or queue.Queue()
+        self.out_q = out_q if out_q is not None else queue.Queue()
         self._stop_evt = threading.Event()
-        self._kick = threading.Event()   # allows an immediate rescan on demand
- 
-    def update_baseline(self, new_baseline): self.baseline = new_baseline
-    def stop(self): self._stop_evt.set()
+        self._kick = threading.Event()
+        self.source_ip, self.source_mask, self.source_mac = source_ip, source_mask, source_mac
+        self._seen = {}
+        self._names = {}
+        self._last_publish = 0
+        self._interface_index = None
+
+    def update_baseline(self, new_baseline): self.baseline = dict(new_baseline)
+    def stop(self):
+        self._stop_evt.set()
+        self._kick.set()
     def refresh_now(self): self._kick.set()
- 
-    def run(self):
+
+    def _probe(self, ip, cached, local):
+        if self._stop_evt.is_set():
+            return None
+        evidence, mac, ttl = [], cached.get(ip), None
+        verified = False
+        if ip == self.source_ip:
+            evidence.append('This PC')
+            verified = True
+            mac = _discovery_mac(self.source_mac) or mac
+        else:
+            if local:
+                resolved = _discovery_send_arp(ip, self.source_ip, self._interface_index)
+                if resolved:
+                    mac = resolved
+                    evidence.append('ARP reply')
+                    verified = True
+            if not self._stop_evt.is_set():
+                alive, ttl = _discovery_ping(ip, self._stop_evt)
+                if alive:
+                    evidence.append('ICMP')
+                    verified = True
+                elif not verified:
+                    tcp = _discovery_tcp(ip, self.source_ip, self._stop_evt)
+                    if tcp:
+                        evidence.append(tcp)
+                        verified = True
+                    if not verified and not self._stop_evt.is_set():
+                        # A second resolution and longer echo window accommodate packet loss.
+                        if local and not evidence:
+                            resolved = _discovery_send_arp(ip, self.source_ip, self._interface_index)
+                            if resolved:
+                                mac = resolved
+                                evidence.append('ARP reply (retry)')
+                                verified = True
+                        alive, ttl = _discovery_ping(ip, self._stop_evt, 1000)
+                        if alive:
+                            evidence.append('ICMP retry')
+                            verified = True
+        if not evidence and mac:
+            evidence.append('ARP cache only')
+        if not evidence:
+            return None
+        return dict(ip=ip, mac=mac or 'Unknown', ttl=ttl, evidence=evidence,
+                    verified=verified, last_seen=datetime.now().isoformat(timespec='seconds') if verified else None)
+
+    def _nodes(self, observations, final=False):
+        baseline = dict(self.baseline)
+        nodes = []
+        for ip in sorted(set(observations) | set(self._seen) | set(baseline), key=ipaddress.IPv4Address):
+            record = observations.get(ip)
+            previous = self._seen.get(ip, {})
+            if record:
+                mac = record['mac']
+                presence = 'Responding' if record['verified'] else 'Unconfirmed ARP'
+                if record['verified']:
+                    status = ('Newly observed' if ip not in baseline else
+                              'Address changed' if baseline[ip] != mac and mac != 'Unknown' else 'Known') if baseline else 'Unreviewed'
+                else:
+                    status = 'Unconfirmed'
+                evidence = ', '.join(record['evidence'])
+                seen = record.get('last_seen') or previous.get('last_seen') or 'Unknown'
+                ttl = record.get('ttl')
+            else:
+                mac = previous.get('mac') or baseline.get(ip, 'Unknown')
+                presence = 'Not responding' if final else 'Pending'
+                status, evidence = 'Missing', 'Previously observed; not proof of offline'
+                seen, ttl = previous.get('last_seen') or 'Unknown', None
+            nodes.append(dict(ip=ip,mac=mac,vendor=get_vendor(mac),os=get_os_from_ttl(ttl) if ttl else 'Unknown',
+                              status=status,name=self._names.get(ip),presence=presence,evidence=evidence,last_seen=seen))
+        return nodes
+
+    def _publish(self, observations, completed, total, final=False, notice=''):
+        now = time.monotonic()
+        if not final and now-self._last_publish < 1:
+            return
+        self._last_publish = now
+        payload = dict(nodes=self._nodes(observations,final),gateway=self.gateway,
+                       discovery_progress='%d/%d addresses checked%s' % (completed,total,' · Sweep complete' if final else ''),
+                       discovery_notice=notice)
+        # Latest snapshot wins; a final result must never be dropped behind partial results.
         try:
-            net = ipaddress.ip_network(self.cidr, strict=False)
-            if net.num_addresses > 4096:
-                return
-            ips = [str(ip) for ip in net.hosts()]
-        except ValueError: return
- 
-        # OPTIMIZATION: Dynamic Thread Pool
-        # Scales based on network size (fast for /24, robust for /22)
-        max_workers = 25
-        if len(ips) > 500: max_workers = 50
-        if len(ips) > 4000: max_workers = 100
- 
-        while not self._stop_evt.is_set():
-            self._kick.clear()
-            alive_results = {}
-            lock = threading.Lock()
-            
-            # The task for a single IP
-            def scan_host(ip):
-                if self._stop_evt.is_set(): return
-                is_alive, ttl = _ping_details(ip)
-                if is_alive:
-                    with lock: alive_results[ip] = ttl
- 
-            # Use ThreadPoolExecutor to manage threads efficiently
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                list(executor.map(scan_host, ips))
- 
-            arp = _arp_table()
-            nodes = []
-            for ip in sorted(alive_results.keys()):
-                mac = arp.get(ip, "Unknown")
-                ttl = alive_results[ip]
-                vendor = get_vendor(mac)
-                os_guess = get_os_from_ttl(ttl)
-                status = "Unreviewed"
-                if self.baseline:
-                    status = "Known"
-                    if ip not in self.baseline: status = "Newly observed"
-                    elif self.baseline[ip] != mac and mac != "Unknown": status = "Address changed"
-                nodes.append({'ip': ip, 'mac': mac, 'vendor': vendor, 'os': os_guess, 'status': status, 'name': _reverse_dns(ip)})
-            
-            if self.baseline:
-                active_ips = set(alive_results.keys())
-                for b_ip, b_mac in self.baseline.items():
-                    if b_ip not in active_ips:
-                        nodes.append({'ip': b_ip, 'mac': b_mac, 'vendor': get_vendor(b_mac), 'os': 'Offline', 'status': 'Missing', 'name': 'OFFLINE'})
- 
-            payload = {'nodes': nodes, 'gateway': self.gateway}
+            self.out_q.put_nowait(payload)
+        except queue.Full:
+            try: self.out_q.get_nowait()
+            except queue.Empty: pass
             try: self.out_q.put_nowait(payload)
             except queue.Full: pass
-            
-            for _ in range(self.interval):
-                if self._stop_evt.is_set(): break
-                if self._kick.wait(timeout=1):
+
+    def run(self):
+        from concurrent.futures import wait, FIRST_COMPLETED
+        try:
+            net = ipaddress.IPv4Network(self.cidr,strict=False)
+            if net.num_addresses > 4096:
+                return
+            local_net = ipaddress.IPv4Network('%s/%s' % (self.source_ip,self.source_mask),strict=False) if self.source_ip and self.source_mask else None
+            local = local_net is not None and net.subnet_of(local_net)
+            ips = [str(x) for x in net.hosts()]
+        except ValueError:
+            return
+        self._interface_index = _discovery_interface_index(self.source_ip) if local else None
+        local = local and self._interface_index is not None
+        notice = 'ARP + ICMP + TCP; cached entries are unconfirmed.' if local else 'ICMP + TCP; ARP unavailable outside the selected adapter subnet.'
+        # Fixed upper bound regardless of subnet size. No thousands of queued futures.
+        with ThreadPoolExecutor(max_workers=32,thread_name_prefix='NetversityDiscovery') as pool:
+            while not self._stop_evt.is_set():
+                self._kick.clear()
+                observations = {}
+                cached = _discovery_arp_cache(self.source_ip,net) if local else {}
+                remaining = iter(ips)
+                pending = {}
+                completed = 0
+                def refill():
+                    while len(pending)<32 and not self._stop_evt.is_set():
+                        ip = next(remaining,None)
+                        if ip is None: break
+                        pending[pool.submit(self._probe,ip,cached,local)] = ip
+                refill()
+                while pending and not self._stop_evt.is_set():
+                    done,_ = wait(pending,timeout=0.15,return_when=FIRST_COMPLETED)
+                    for future in done:
+                        pending.pop(future)
+                        completed += 1
+                        try: record = future.result()
+                        except Exception: record = None
+                        if record:
+                            observations[record['ip']] = record
+                            if record['verified']:
+                                self._seen[record['ip']] = dict(record)
+                    self._publish(observations,completed,len(ips),notice=notice)
+                    refill()
+                if self._stop_evt.is_set():
+                    for future in pending: future.cancel()
                     break
- 
- 
+                self._publish(observations,completed,len(ips),True,notice)
+                # Names are optional enrichment, after responsive hosts are already visible.
+                name_ips = iter(ip for ip,r in observations.items() if r['verified'] and ip not in self._names)
+                names = {}
+                while not self._stop_evt.is_set():
+                    while len(names)<4:
+                        ip=next(name_ips,None)
+                        if ip is None: break
+                        names[pool.submit(_discovery_name,ip,self._stop_evt)] = ip
+                    if not names: break
+                    done,_=wait(names,timeout=0.15,return_when=FIRST_COMPLETED)
+                    for future in done:
+                        ip=names.pop(future)
+                        try: self._names[ip]=future.result()
+                        except Exception: self._names[ip]=None
+                for future in names: future.cancel()
+                if self._stop_evt.is_set(): break
+                self._publish(observations,completed,len(ips),True,notice)
+                self._kick.wait(self.interval)
+
+
 # ---------------------------
 # Nmap Vulnerability Assessment
 # ---------------------------
@@ -1246,7 +1463,7 @@ import webbrowser
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-APP_VERSION = '6.0'
+APP_VERSION = '7.5'
 DATA_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'Netversity'
 BG, PANEL, FIELD = '#151a22', '#1e2632', '#263140'
 TEXT, MUTED, LINE = '#e8eef7', '#aab8cb', '#364557'
@@ -1591,6 +1808,1463 @@ class PingPane(ttk.Frame):
         self.after(100, self._poll_output)
 
 
+# ---------------------------------------------------------------------------
+# Windows Firewall: fixed PowerShell transport, validation and dedicated page
+# ---------------------------------------------------------------------------
+import base64
+import uuid
+
+
+class FirewallError(RuntimeError):
+    pass
+
+
+def firewall_addresses(value):
+    """Only explicit peers/subnets, never hostnames or executable PS fragments."""
+    if not value.strip() or value.strip().lower() == 'any':
+        return ['Any']
+    result = []
+    for token in value.split(','):
+        token = token.strip()
+        if not token or '%' in token:
+            raise ValueError('Enter comma-separated IPv4/IPv6 addresses or CIDR subnets.')
+        try:
+            parsed = ipaddress.ip_network(token, strict=False) if '/' in token else ipaddress.ip_address(token)
+        except ValueError:
+            raise ValueError(f'Invalid IP address or subnet: {token}') from None
+        normalized = str(parsed)
+        if normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def firewall_ports(value):
+    if not value.strip() or value.strip().lower() == 'any':
+        return ['Any']
+    result = []
+    for token in value.split(','):
+        token = token.strip()
+        if not re.fullmatch(r'[0-9]{1,5}(?:-[0-9]{1,5})?', token):
+            raise ValueError('Ports must be numbers or ranges, for example 443,8000-8010.')
+        bounds = [int(v) for v in token.split('-')]
+        if not all(1 <= v <= 65535 for v in bounds) or bounds[0] > bounds[-1]:
+            raise ValueError('Ports must be between 1 and 65535, in ascending ranges.')
+        normalized = '-'.join(str(v) for v in bounds)
+        if normalized not in result:
+            result.append(normalized)
+    return result
+
+
+def validate_firewall_rule(values):
+    name = values.get('name', '').strip()
+    if not name or len(name) > 180 or any(ord(c) < 32 for c in name):
+        raise ValueError('Enter a rule name of 1–180 characters, without control characters.')
+    for key, choices in (('action', ('Allow', 'Block')), ('direction', ('Inbound', 'Outbound', 'Both')),
+                         ('protocol', ('Any', 'TCP', 'UDP'))):
+        if values.get(key) not in choices:
+            raise ValueError(f'Choose a valid {key}.')
+    profiles = values.get('profiles', [])
+    if not profiles or not set(profiles) <= {'Domain', 'Private', 'Public'}:
+        raise ValueError('Select at least one firewall profile.')
+    addresses = firewall_addresses(values.get('addresses', ''))
+    local = firewall_ports(values.get('local_ports', ''))
+    remote = firewall_ports(values.get('remote_ports', ''))
+    if values['protocol'] == 'Any' and (local != ['Any'] or remote != ['Any']):
+        raise ValueError('Select TCP or UDP when specifying ports.')
+    program = values.get('program', '').strip()
+    if program:
+        program = os.path.normpath(os.path.expandvars(program))
+        if not os.path.isabs(program) or not os.path.isfile(program) or not program.lower().endswith('.exe'):
+            raise ValueError('Choose the full path of an existing desktop application (.exe).')
+    if not program and addresses == ['Any'] and local == ['Any'] and remote == ['Any']:
+        raise ValueError('Specify an application, remote IP/subnet, or port to limit this rule.')
+    return dict(name=name, action=values['action'], direction=values['direction'], protocol=values['protocol'],
+                profiles=list(dict.fromkeys(profiles)), addresses=addresses, program=program or 'Any',
+                local_ports=local, remote_ports=remote, token=uuid.uuid4().hex)
+
+
+# Input is JSON read from stdin. No user-controlled value is evaluated as code.
+FIREWALL_PS = r'''
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$script:filterCache = @{}
+function Read-Filters($r, $store) {
+    $result = @{}
+    foreach ($kind in @('Application','Port','Address','Service','Interface','InterfaceType')) {
+        $cmd = 'Get-NetFirewall' + $kind + 'Filter'
+        $key = $store + ':' + $kind
+        $cache = $script:filterCache[$key]
+        if ($null -ne $cache -and $cache.ContainsKey([string]$r.InstanceID)) {
+            $result[$kind] = $cache[[string]$r.InstanceID]
+        } else {
+            # Fall back to the association when a provider exposes different IDs.
+            $result[$kind] = $r | & $cmd
+        }
+    }
+    return $result
+}
+function Exact-Local($name) {
+    $found = @(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object { $_.Name -ceq $name })
+    if ($found.Count -ne 1) { throw 'The local rule no longer exists or its identity is ambiguous. Refresh the list.' }
+    $active = @(Get-NetFirewallRule -PolicyStore ActiveStore -TracePolicyStore | Where-Object { $_.Name -ceq $name })
+    if (@($active | Where-Object { [string]$_.PolicyStoreSourceType -ne 'Local' }).Count -gt 0) {
+        throw 'This rule is controlled by another policy source and cannot be changed here.'
+    }
+    $script:lastExactActive = $active
+    return $found[0]
+}
+function Rule-Fingerprint($r) {
+    $filters = Read-Filters $r 'PersistentStore'
+    $a=$filters.Application; $p=$filters.Port; $d=$filters.Address
+    $s=$filters.Service; $i=$filters.Interface; $t=$filters.InterfaceType
+    $f = @([string]$r.Name,[string]$r.DisplayName,[string]$r.Enabled,[string]$r.Direction,
+        [string]$r.Action,[string]$r.Profile,[string]$r.Description,[string]$r.EdgeTraversalPolicy,
+        [string]$a.Program,[string]$a.Package,[string]$p.Protocol,(@($p.LocalPort)-join ','),
+        (@($p.RemotePort)-join ','),(@($d.LocalAddress)-join ','),(@($d.RemoteAddress)-join ','),
+        [string]$s.Service,(@($i.InterfaceAlias)-join ','),[string]$t.InterfaceType) | ConvertTo-Json -Compress
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return [Convert]::ToBase64String($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($f))) }
+    finally { $sha.Dispose() }
+}
+
+function Canonical-Address($value) {
+    $value=([string]$value).Trim()
+    if (-not $value) { throw 'Missing saved address scope.' }
+    if ($value -ieq 'Any' -or $value -eq '*') { return 'any' }
+    $range=$value -split '-',2
+    if ($range.Count -eq 2) {
+        $first=[System.Net.IPAddress]::Parse($range[0].Trim())
+        $last=[System.Net.IPAddress]::Parse($range[1].Trim())
+        if ($first.AddressFamily -ne $last.AddressFamily) { throw 'Invalid saved address range.' }
+        $lo=[BitConverter]::ToString($first.GetAddressBytes()).Replace('-','')
+        $hi=[BitConverter]::ToString($last.GetAddressBytes()).Replace('-','')
+        if ([string]::CompareOrdinal($lo,$hi) -gt 0) { throw 'Invalid saved address range order.' }
+        return ('{0}:{1}-{2}' -f $first.GetAddressBytes().Length,$lo,$hi)
+    }
+    $parts=$value -split '/',2
+    $ip=[System.Net.IPAddress]::Parse($parts[0])
+    [byte[]]$start=$ip.GetAddressBytes()
+    [byte[]]$end=$start.Clone()
+    $bits=$start.Length*8
+    $prefix=$bits
+    if ($parts.Count -eq 2) {
+        if ($parts[1] -match '^\d+$') { $prefix=[int]$parts[1] }
+        else {
+            $mask=[System.Net.IPAddress]::Parse($parts[1]).GetAddressBytes()
+            if ($mask.Length -ne $start.Length) { throw 'Invalid saved subnet mask.' }
+            $prefix=0; $zeroSeen=$false
+            foreach ($b in $mask) {
+                for($bit=7;$bit -ge 0;$bit--) {
+                    if ($b -band (1 -shl $bit)) {
+                        if ($zeroSeen) { throw 'Non-contiguous saved subnet mask.' }
+                        $prefix++
+                    } else { $zeroSeen=$true }
+                }
+            }
+        }
+    }
+    if ($prefix -lt 0 -or $prefix -gt $bits) { throw 'Invalid saved address prefix.' }
+    for($i=0;$i -lt $start.Length;$i++) {
+        $count=[Math]::Min(8,[Math]::Max(0,$prefix-8*$i))
+        $maskByte=if($count -eq 0){0}else{(255 -shl (8-$count)) -band 255}
+        $start[$i]=$start[$i] -band $maskByte
+        $end[$i]=$start[$i] -bor (255 -bxor $maskByte)
+    }
+    $lo=[BitConverter]::ToString($start).Replace('-','')
+    $hi=[BitConverter]::ToString($end).Replace('-','')
+    return ('{0}:{1}-{2}' -f $start.Length,$lo,$hi)
+}
+function Canonical-Addresses($values) {
+    $items=@(foreach($value in @($values)) {
+        foreach($item in ([string]$value -split ',')) { Canonical-Address $item }
+    })
+    if (-not $items.Count) { throw 'Missing saved address scope.' }
+    return @($items | Sort-Object -Unique)
+}
+function Profile-Bits($values) {
+    $bits=0; $found=$false
+    foreach($value in @($values)) {
+        foreach($part in ([string]$value -split ',')) {
+            $part=$part.Trim(); $found=$true
+            switch ($part.ToLowerInvariant()) {
+                'any' { $bits=$bits -bor 7 }
+                'domain' { $bits=$bits -bor 1 }
+                'private' { $bits=$bits -bor 2 }
+                'public' { $bits=$bits -bor 4 }
+                default {
+                    if ($part -notmatch '^[0-7]$') { throw 'Unknown saved firewall profile scope.' }
+                    $n=[int]$part
+                    $bits=$bits -bor $(if($n -eq 0){7}else{$n})
+                }
+            }
+        }
+    }
+    if (-not $found -or $bits -eq 0) { throw 'Missing saved firewall profile scope.' }
+    return $bits
+}
+
+function Snapshot {
+    $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore | ForEach-Object {
+        $state = $null
+        if ([string]$_.Enabled -eq 'True') { $state = $true }
+        if ([string]$_.Enabled -eq 'False') { $state = $false }
+        [pscustomobject]@{name=[string]$_.Name; enabled=$state;
+            local_rules=[string]$_.AllowLocalFirewallRules; inbound=[string]$_.DefaultInboundAction;
+            outbound=[string]$_.DefaultOutboundAction}
+    })
+    $local = @{}
+    @(Get-NetFirewallRule -PolicyStore PersistentStore) | ForEach-Object { $local[$_.Name] = $_ }
+    $active = @(Get-NetFirewallRule -PolicyStore ActiveStore -TracePolicyStore)
+    # Bulk queries avoid thousands of repeated CIM association requests.
+    foreach ($store in @('ActiveStore','PersistentStore')) {
+        foreach ($kind in @('Application','Port','Address','Service','Interface','InterfaceType')) {
+            $map = @{}; $cmd = 'Get-NetFirewall' + $kind + 'Filter'
+            foreach ($filter in @(& $cmd -PolicyStore $store)) {
+                if ($filter.InstanceID) { $map[[string]$filter.InstanceID] = $filter }
+            }
+            $script:filterCache[($store + ':' + $kind)] = $map
+        }
+    }
+    $seen = @{}
+    $all = @($active)
+    foreach ($r in $active) { $seen[$r.Name] = $true }
+    foreach ($r in $local.Values) { if (-not $seen.ContainsKey($r.Name)) { $all += $r } }
+    $rows = @(foreach ($r in $all) {
+        $store = if ($seen.ContainsKey($r.Name)) { 'ActiveStore' } else { 'PersistentStore' }
+        $filters = Read-Filters $r $store
+        $a=$filters.Application; $p=$filters.Port; $d=$filters.Address; $s=$filters.Service
+        $editable = $local.ContainsKey($r.Name) -and (([string]$r.PolicyStoreSourceType -eq 'Local') -or (-not $seen.ContainsKey($r.Name)))
+        $fingerprint = ''; if ($editable) { $fingerprint = Rule-Fingerprint $local[$r.Name] }
+        [pscustomobject]@{id=[string]$r.Name; name=[string]$r.DisplayName; enabled=([string]$r.Enabled -eq 'True');
+            direction=[string]$r.Direction; action=[string]$r.Action; profiles=[string]$r.Profile;
+            program=[string]$a.Program; package=[string]$a.Package; service=[string]$s.Service;
+            protocol=[string]$p.Protocol; local_ports=@($p.LocalPort); remote_ports=@($p.RemotePort);
+            local_addresses=@($d.LocalAddress); remote_addresses=@($d.RemoteAddress);
+            source=[string]$r.PolicyStoreSource; source_type=[string]$r.PolicyStoreSourceType;
+            enforcement=[string]$r.EnforcementStatus; status=[string]$r.Status;
+            description=[string]$r.Description; editable=[bool]$editable; fingerprint=$fingerprint;
+            active_store=$seen.ContainsKey($r.Name)}
+    })
+    return @{profiles=$profiles; rules=$rows}
+}
+try {
+    $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+    Import-Module NetSecurity -ErrorAction Stop
+    $result = $null
+    switch ([string]$request.operation) {
+        'snapshot' { $result = Snapshot }
+        'profile' {
+            if ([string]$request.profile -notin @('Domain','Private','Public')) { throw 'Invalid profile.' }
+            $current = Get-NetFirewallProfile -PolicyStore ActiveStore -Name $request.profile
+            if (([string]$current.Enabled -eq 'True') -ne [bool]$request.expected) { throw 'Profile changed since it was displayed. Refresh and try again.' }
+            $enabledValue = if ($request.enabled) { 'True' } else { 'False' }
+            Set-NetFirewallProfile -PolicyStore PersistentStore -Name $request.profile -Enabled $enabledValue
+            $check = Get-NetFirewallProfile -PolicyStore ActiveStore -Name $request.profile
+            if (([string]$check.Enabled -eq 'True') -ne [bool]$request.enabled) {
+                throw 'The local setting was saved, but effective policy does not match. A managed policy may override it. Refresh to see the effective state.'
+            }
+            $result = @{message='Firewall profile updated and verified.';
+                change=@{name=[string]$check.Name; enabled=([string]$check.Enabled -eq 'True')}}
+        }
+        { $_ -in @('toggle','delete') } {
+            $rule = Exact-Local ([string]$request.id)
+            if ((Rule-Fingerprint $rule) -cne [string]$request.fingerprint) { throw 'Rule changed since it was displayed. Refresh before changing it.' }
+            if ($request.operation -eq 'toggle') {
+                $enabledValue = if ($request.enabled) { 'True' } else { 'False' }
+                $rule | Set-NetFirewallRule -Enabled $enabledValue
+                $check = Exact-Local ([string]$request.id)
+                if (([string]$check.Enabled -eq 'True') -ne [bool]$request.enabled) { throw 'Rule state could not be verified.' }
+                $effective = @($script:lastExactActive)
+                if ($effective.Count -ne 1 -or ([string]$effective[0].Enabled -eq 'True') -ne [bool]$request.enabled) {
+                    throw 'Local rule was updated, but its effective state could not be verified. Refresh before retrying.'
+                }
+                $result = @{message='Rule state updated and verified.';
+                    change=@{id=[string]$check.Name; enabled=([string]$effective[0].Enabled -eq 'True');
+                        fingerprint=(Rule-Fingerprint $check); enforcement=[string]$effective[0].EnforcementStatus;
+                        status=[string]$effective[0].Status}}
+            } else {
+                $rule | Remove-NetFirewallRule
+                $remaining = @(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object { $_.Name -ceq [string]$request.id })
+                if ($remaining.Count -ne 0) { throw 'Rule deletion could not be verified.' }
+                $result = @{message='Local rule deleted and verified.'}
+            }
+        }
+        'create' {
+            $v = $request.rule
+            $directions = @([string]$v.direction)
+            if ($v.direction -eq 'Both') { $directions = @('Inbound','Outbound') }
+            $created = @()
+            try {
+                foreach ($direction in $directions) {
+                    $id = 'Netversity-' + [string]$v.token + '-' + $direction
+                    $params = @{Name=$id; DisplayName=([string]$v.name + ' [' + $direction + ']');
+                        Group='Netversity'; Description='Created by Netversity Firewall'; PolicyStore='PersistentStore';
+                        Direction=$direction; Action=[string]$v.action; Enabled='True';
+                        Profile=([string[]]$v.profiles); Program=[string]$v.program;
+                        RemoteAddress=([string[]]$v.addresses); Protocol=[string]$v.protocol}
+                    if ($v.protocol -ne 'Any') {
+                        $params.LocalPort = [string[]]$v.local_ports; $params.RemotePort = [string[]]$v.remote_ports
+                    }
+                    New-NetFirewallRule @params | Out-Null
+                    $created += $id
+                    $check = Exact-Local $id
+                    if ([string]$check.Action -ne [string]$v.action -or [string]$check.Enabled -ne 'True' -or
+                        [string]$check.Direction -ne $direction) { throw 'Created rule could not be verified.' }
+                    $filters = Read-Filters $check 'PersistentStore'
+                    $expectedAddresses=@(Canonical-Addresses $v.addresses)
+                    $savedAddresses=@(Canonical-Addresses $filters.Address.RemoteAddress)
+                    if (@(Compare-Object -ReferenceObject $expectedAddresses -DifferenceObject $savedAddresses).Count) {
+                        throw 'The saved remote IP/subnet scope does not match the requested rule.'
+                    }
+                    if ((Profile-Bits $check.Profile) -ne (Profile-Bits $v.profiles)) {
+                        throw 'The saved firewall profile scope does not match the requested rule.'
+                    }
+                    $savedProgram = [Environment]::ExpandEnvironmentVariables([string]$filters.Application.Program)
+                    if ($savedProgram -ine [string]$v.program) {
+                        throw 'The saved application scope does not match the requested rule.'
+                    }
+                    $protocol = [string]$filters.Port.Protocol
+                    $expectedProtocol = switch ([string]$v.protocol) { 'TCP' { '6' } 'UDP' { '17' } 'Any' { '256' } }
+                    if ($protocol -ine [string]$v.protocol -and $protocol -ne $expectedProtocol) {
+                        throw 'The saved protocol does not match the requested rule.'
+                    }
+                    if ($v.protocol -ne 'Any') {
+                        foreach ($field in @('LocalPort','RemotePort')) {
+                            $wanted = if ($field -eq 'LocalPort') { @($v.local_ports) } else { @($v.remote_ports) }
+                            if (@(Compare-Object -ReferenceObject $wanted -DifferenceObject @($filters.Port.$field)).Count) {
+                                throw 'The saved port scope does not match the requested rule.'
+                            }
+                        }
+                    }
+                }
+            } catch {
+                $reason = $_.Exception.Message; $residual = @()
+                foreach ($id in $created) {
+                    try {
+                        Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object { $_.Name -ceq $id } | Remove-NetFirewallRule
+                        if (@(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object { $_.Name -ceq $id }).Count) {
+                            $residual += $id
+                        }
+                    }
+                    catch { $residual += $id }
+                }
+                if ($residual.Count) { throw ($reason + ' Cleanup failed for: ' + ($residual -join ', ')) }
+                throw ($reason + ' Any rules created by this operation were removed.')
+            }
+            $result = @{message=('Created and verified ' + $created.Count + ' local rule(s). Review effective policy after refresh.'); ids=$created}
+        }
+        default { throw 'Unknown firewall operation.' }
+    }
+    @{ok=$true; data=$result} | ConvertTo-Json -Depth 8 -Compress
+} catch {
+    @{ok=$false; error=$_.Exception.Message} | ConvertTo-Json -Depth 4 -Compress
+    exit 1
+}
+'''
+
+
+FIREWALL_READ_PS = r'''
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+function Optional-Property($rule, $name, $fallback='Any') {
+    try { $value=[string]$rule.$name; if ($value) { return $value } } catch {}
+    return $fallback
+}
+try {
+    $fw = New-Object -ComObject HNetCfg.FwPolicy2
+    $profiles = @(foreach ($entry in @(@('Domain',1),@('Private',2),@('Public',4))) {
+        [pscustomobject]@{name=$entry[0]; enabled=[bool]$fw.FirewallEnabled($entry[1]); local_rules='Unknown'}
+    })
+    $index=0
+    $rows = @(foreach ($r in $fw.Rules) {
+        $index++
+        $scope = @(if ($r.Profiles -band 1) { 'Domain' }; if ($r.Profiles -band 2) { 'Private' }; if ($r.Profiles -band 4) { 'Public' })
+        [pscustomobject]@{id=('readonly-'+$index); name=[string]$r.Name; enabled=[bool]$r.Enabled;
+            direction=$(if ($r.Direction -eq 1) { 'Inbound' } else { 'Outbound' });
+            action=$(if ($r.Action -eq 1) { 'Allow' } else { 'Block' }); profiles=($scope -join ', ');
+            program=(Optional-Property $r 'ApplicationName'); package=(Optional-Property $r 'LocalAppPackageId' '');
+            service=(Optional-Property $r 'ServiceName'); protocol=[string]$r.Protocol;
+            local_ports=@((Optional-Property $r 'LocalPorts') -split ',');
+            remote_ports=@((Optional-Property $r 'RemotePorts') -split ',');
+            local_addresses=@((Optional-Property $r 'LocalAddresses') -split ',');
+            remote_addresses=@((Optional-Property $r 'RemoteAddresses') -split ',');
+            source='Windows Firewall API'; source_type='Compatibility'; enforcement='Unknown';
+            status='Read-only compatibility view'; description=(Optional-Property $r 'Description' '');
+            editable=$false; fingerprint=''; active_store=$false}
+    })
+    @{ok=$true; data=@{profiles=$profiles; rules=$rows; read_only=$true;
+        notice='Read-only Windows Firewall view. Profile switches show local settings; organisation policy may differ. Restart as administrator to load editable rules.'}} | ConvertTo-Json -Depth 8 -Compress
+} catch { @{ok=$false; error=$_.Exception.Message} | ConvertTo-Json -Compress; exit 1 }
+'''
+
+
+class FirewallService:
+    # Windows rejects command lines over 32,767 characters, and FIREWALL_PS is about 32,000 once
+    # encoded. The script therefore travels in an environment variable (limit 32,767 characters
+    # of raw text) and only this short bootstrap is passed via -EncodedCommand. The JSON request
+    # still arrives on stdin, so no user value is ever evaluated as code.
+    SCRIPT_ENV = 'NETVERSITY_PS_SCRIPT'
+    BOOTSTRAP = ("$s=[Environment]::GetEnvironmentVariable('NETVERSITY_PS_SCRIPT'); "
+                 "[Environment]::SetEnvironmentVariable('NETVERSITY_PS_SCRIPT',$null); "
+                 ". ([scriptblock]::Create($s))")
+
+    def __init__(self, runner=None, admin_check=None):
+        self.runner = runner or subprocess.run
+        self.admin_check = admin_check or is_admin
+
+    def request(self, operation, **payload):
+        if operation not in ('snapshot', 'profile', 'toggle', 'delete', 'create'):
+            raise FirewallError('Unknown firewall operation.')
+        if operation != 'snapshot' and not self.admin_check():
+            raise FirewallError('Restart Netversity as administrator to change firewall settings.')
+        try:
+            return self._request_script(FIREWALL_PS, operation, payload)
+        except FirewallError as primary:
+            if operation != 'snapshot':
+                raise
+            try:
+                data = self._request_script(FIREWALL_READ_PS, operation, payload)
+                data['notice'] = data.get('notice', 'Read-only compatibility view.') + ' Primary query: ' + str(primary)[:250]
+                return data
+            except FirewallError as fallback:
+                raise FirewallError(f'Firewall query failed: {primary}. Compatibility query: {fallback}. '
+                                    'Use Restart as administrator if access was denied.') from primary
+
+    def _request_script(self, script, operation, payload):
+        executable = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'),
+                                  'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+        if len(script) > 32000:
+            raise FirewallError('Internal firewall script is too large to launch.')
+        encoded = base64.b64encode(self.BOOTSTRAP.encode('utf-16-le')).decode('ascii')
+        env = dict(os.environ); env[self.SCRIPT_ENV] = script
+        try:
+            result = self.runner([executable, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                                 input=json.dumps(dict(operation=operation, **payload)), capture_output=True,
+                                 text=True, encoding='utf-8', errors='replace', timeout=180, env=env,
+                                 creationflags=_NO_WINDOW_FLAGS)
+        except subprocess.TimeoutExpired:
+            raise FirewallError('Windows did not respond in time. A change may have completed; refresh before retrying.') from None
+        except OSError as exc:
+            raise FirewallError(f'Cannot contact Windows Firewall: {exc}') from exc
+        try:
+            response = json.loads(result.stdout.lstrip('\ufeff').strip())
+        except (ValueError, AttributeError):
+            raise FirewallError('Windows returned an unreadable response. ' + (result.stderr or '')[:500]) from None
+        if not isinstance(response, dict) or result.returncode or response.get('ok') is not True:
+            message = response.get('error', 'Windows rejected the operation.') if isinstance(response, dict) else 'Invalid response.'
+            raise FirewallError(message)
+        data = response.get('data')
+        if not isinstance(data, dict):
+            raise FirewallError('Windows returned an incomplete response.')
+        if operation == 'snapshot':
+            if not isinstance(data.get('profiles'), list) or not isinstance(data.get('rules'), list):
+                raise FirewallError('Windows returned incomplete firewall data.')
+            profiles = data['profiles']
+            if len(profiles) != 3 or any(not isinstance(p, dict) for p in profiles) or {p.get('name') for p in profiles} != {'Domain', 'Private', 'Public'}:
+                raise FirewallError('Windows did not return all three firewall profiles.')
+            if any(p.get('enabled') is not None and type(p['enabled']) is not bool for p in profiles):
+                raise FirewallError('Windows returned an unknown profile state.')
+            for rule in data['rules']:
+                if not isinstance(rule, dict) or not all(isinstance(rule.get(k), str) for k in ('id', 'name', 'direction', 'action')) or type(rule.get('enabled')) is not bool:
+                    raise FirewallError('Windows returned an incomplete rule record.')
+                if type(rule.get('editable')) is not bool or (rule['editable'] and not rule.get('fingerprint')):
+                    raise FirewallError('Windows returned incomplete rule ownership information.')
+        return data
+
+
+class FirewallSwitch(tk.Canvas):
+    """Focusable switch: state changes only after a verified service refresh."""
+    def __init__(self, master, command, **kwargs):
+        super().__init__(master, width=48, height=28, bg=PANEL, highlightthickness=1,
+                         highlightbackground=PANEL, highlightcolor=ACCENT, takefocus=True, **kwargs)
+        self.command, self.enabled, self.value = command, False, None
+        self.bind('<Button-1>', self._activate)
+        self.bind('<space>', self._activate)
+        self.bind('<Return>', self._activate)
+        self.set(None, False)
+
+    def _activate(self, event=None):
+        if self.enabled:
+            self.focus_set(); self.command()
+        return 'break'
+
+    def set(self, value, enabled=True):
+        self.value, self.enabled = value, enabled
+        self.configure(cursor='hand2' if enabled else 'arrow')
+        self.delete('all')
+        color = '#20cbb7' if value is True else '#3b4350'
+        self.create_line(13, 14, 35, 14, fill=color, width=22, capstyle=tk.ROUND)
+        if value is None:
+            self.create_text(24, 14, text='?', fill=TEXT)
+        else:
+            x = 35 if value else 13
+            self.create_oval(x-8, 6, x+8, 22, fill=BG if enabled else MUTED, outline='')
+
+
+class FirewallPage(ttk.Frame):
+    PAGE_SIZE = 30
+
+    def __init__(self, master, app, service=None):
+        super().__init__(master)
+        self.app, self.service = app, service or FirewallService()
+        self.busy, self.loaded, self.valid = False, False, False
+        self.read_only = False
+        self._closing = False
+        self._write_inflight = False
+        self.audit_revision = 0
+        self._pending = {}
+        self._uncertain = set()
+        self._switch_queue = []
+        self._switch_workers = 0
+        self._row_controls = {}
+        self.rules, self.profiles, self.page_number = [], {}, 0
+        self.search, self.direction, self.action = tk.StringVar(), tk.StringVar(value='All directions'), tk.StringVar(value='All actions')
+        self.status = tk.StringVar(value='Open this page to read Windows Firewall settings.')
+        self._search_timer = None
+        heading = ttk.Frame(self); heading.pack(fill='x', pady=(0, 18))
+        ttk.Label(heading, text='Firewall', style='Title.TLabel').pack(side='left')
+        self.add_button = ttk.Button(heading, text='+  Add rule', style='Accent.TButton', command=self.add_rule)
+        self.add_button.pack(side='right')
+        self.refresh_button = ttk.Button(heading, text='Refresh', command=self.refresh); self.refresh_button.pack(side='right', padx=8)
+        if not self.service.admin_check():
+            ttk.Button(heading, text='Restart as administrator', command=self.restart_as_admin).pack(side='right', padx=4)
+        ttk.Label(self, text='Control which applications and remote IP addresses can send or receive traffic.', style='Muted.TLabel').pack(anchor='w', pady=(0, 16))
+        cards = ttk.Frame(self); cards.pack(fill='x', pady=(0, 18))
+        self.profile_widgets = {}
+        for col, (name, caption) in enumerate((('Domain', 'Organisation networks'), ('Private', 'Trusted home networks'), ('Public', 'Public and untrusted networks'))):
+            cards.columnconfigure(col, weight=1, uniform='profile')
+            card = ttk.Frame(cards, style='Panel.TFrame', padding=14); card.grid(row=0, column=col, sticky='nsew', padx=(0 if col == 0 else 7, 0))
+            label = tk.Label(card, text=f'{name}  ·  Unknown', bg=PANEL, fg=TEXT, anchor='w', font=('Segoe UI', 11, 'bold'))
+            label.pack(fill='x')
+            tk.Label(card, text=caption, bg=PANEL, fg=MUTED, anchor='w').pack(fill='x', pady=6)
+            toggle = FirewallSwitch(card, command=lambda n=name: self.toggle_profile(n)); toggle.pack(anchor='e')
+            self.profile_widgets[name] = (label, toggle)
+        filters = ttk.Frame(self); filters.pack(fill='x', pady=(0, 12))
+        ttk.Entry(filters, textvariable=self.search).pack(side='left', fill='x', expand=True)
+        ttk.Combobox(filters, textvariable=self.direction, values=('All directions', 'Inbound', 'Outbound'), state='readonly', width=16).pack(side='left', padx=8)
+        ttk.Combobox(filters, textvariable=self.action, values=('All actions', 'Allow', 'Block'), state='readonly', width=12).pack(side='left')
+        ttk.Label(self, text='Search names, applications, IP addresses or ports.  L = local port; R = remote port.', style='Muted.TLabel').pack(anchor='w', pady=(0, 8))
+        self.table = ttk.Frame(self); self.table.pack(fill='both', expand=True)
+        self.canvas = tk.Canvas(self.table, bg=PANEL, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(self.table, orient='vertical', command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+        horizontal = ttk.Scrollbar(self.table, orient='horizontal', command=self.canvas.xview)
+        self.canvas.configure(xscrollcommand=horizontal.set)
+        self.table.rowconfigure(0, weight=1); self.table.columnconfigure(0, weight=1)
+        self.canvas.grid(row=0, column=0, sticky='nsew'); scrollbar.grid(row=0, column=1, sticky='ns')
+        horizontal.grid(row=1, column=0, sticky='ew')
+        self.rows_frame = tk.Frame(self.canvas, bg=PANEL)
+        self.rows_window = self.canvas.create_window(0, 0, window=self.rows_frame, anchor='nw')
+        self.rows_frame.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+        self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self.rows_window, width=max(820, e.width)))
+        self.canvas.bind('<MouseWheel>', self._wheel)
+        footer = ttk.Frame(self); footer.pack(fill='x', pady=8)
+        self.count = ttk.Label(footer, style='Muted.TLabel'); self.count.pack(side='left')
+        ttk.Button(footer, text='Copy status', command=self.copy_status).pack(side='left', padx=10)
+        self.next_button = ttk.Button(footer, text='Next', command=lambda: self.change_page(1)); self.next_button.pack(side='right')
+        self.previous_button = ttk.Button(footer, text='Previous', command=lambda: self.change_page(-1)); self.previous_button.pack(side='right', padx=6)
+        ttk.Label(self, textvariable=self.status, wraplength=850, style='Muted.TLabel').pack(fill='x')
+        ttk.Label(self, text='Allow does not override a conflicting Block rule. Turning a rule off does not reverse its action.', wraplength=850, style='Muted.TLabel').pack(fill='x', pady=(6, 0))
+        if not self.service.admin_check():
+            ttk.Label(self, text='Read-only access. Restart Netversity as administrator to make changes.', foreground=WARN).pack(fill='x', pady=6)
+        for variable in (self.search, self.direction, self.action):
+            variable.trace_add('write', self._filter_changed)
+        self._update_controls()
+        self.render()
+
+    def _wheel(self, event):
+        self.canvas.yview_scroll(int(-event.delta / 120), 'units')
+        return 'break'
+
+    def on_show(self):
+        if not self._closing and not self.busy and not self._pending:
+            self.refresh()
+
+    def _audit_changed(self):
+        self.audit_revision += 1
+        audit = getattr(self.app, 'audit_page', None)
+        if audit is not None: audit.firewall_changed()
+
+    def has_pending_work(self):
+        # True only while a change (not a read-only refresh) may still be running in Windows.
+        return bool(self._write_inflight or self._pending or self._switch_queue)
+
+    def close(self):
+        # Application shutdown: accept no new operations and drop queued, not-yet-started switches.
+        self._closing = True
+        self._switch_queue.clear()
+
+    def _filter_changed(self, *args):
+        if self._search_timer:
+            self.after_cancel(self._search_timer)
+        self._search_timer = self.after(150, self._apply_filter)
+
+    def _apply_filter(self):
+        self._search_timer = None
+        self.page_number = 0; self.render()
+
+    def _update_controls(self):
+        writable = self._writable()
+        self.add_button.configure(state='normal' if writable else 'disabled')
+        self.refresh_button.configure(state='disabled' if self.busy or self._pending else 'normal')
+        for name, (label, toggle) in self.profile_widgets.items():
+            profile = self.profiles.get(name)
+            key = ('profile', name)
+            value = profile.get('enabled') if profile and self.valid and key not in self._uncertain else None
+            label.configure(text=f'{name}  ·  ' + ('On' if value is True else 'Off' if value is False else 'Unknown'),
+                            fg=GOOD if value is True else WARN if value is False else MUTED)
+            toggle.set(value, self._profile_writable(name) and value is not None)
+            if key in self._pending:
+                toggle.create_text(24, 14, text='…', fill=TEXT)
+        self._update_row_controls()
+
+    def _update_row_controls(self):
+        for rule, toggle, delete in self._row_controls.values():
+            key = ('toggle', rule['id'])
+            toggle.set(rule['enabled'] if self.valid and key not in self._uncertain else None, self._writable(rule))
+            if key in self._pending:
+                toggle.create_text(24, 14, text='…', fill=TEXT)
+            delete.configure(state='normal' if self._writable(rule) and not self._pending else 'disabled')
+
+    def _run(self, operation, payload=None, after_success=None):
+        if self._closing or self.busy or self._pending:
+            return
+        self._write_inflight = operation != 'snapshot'
+        if self._write_inflight: self._audit_changed()
+        self.status.set('Reading Windows Firewall…' if operation == 'snapshot' else 'Applying change and rereading Windows Firewall…')
+        self.busy = True; self._update_controls(); self.render()
+        def work():
+            outcome = dict(data=None, error=None, message='', applied=False)
+            try:
+                result = self.service.request(operation, **(payload or {}))
+                if operation == 'snapshot':
+                    outcome['data'] = result
+                else:
+                    outcome['applied'] = True
+                    outcome['message'] = result.get('message', 'Change completed.')
+                    outcome['data'] = self.service.request('snapshot')
+            except Exception as exc:
+                outcome['error'] = str(exc)
+            return outcome
+        def done(outcome):
+            self._write_inflight = False
+            if operation != 'snapshot': self._audit_changed()
+            if not self.winfo_exists():
+                return
+            self.busy = False; self.loaded = True
+            if outcome['data'] is not None:
+                data = outcome['data']; self.rules = data['rules']
+                self.profiles = {p['name']: p for p in data['profiles']}
+                self.read_only = data.get('read_only', False)
+                self.valid = True
+                self._uncertain.clear()
+                policy_note = ' Some profiles disallow local rules.' if any(p.get('local_rules') == 'False' for p in self.profiles.values()) else ''
+                self.status.set((outcome['message'] or data.get('notice') or 'Windows Firewall loaded.') + f' Updated {time.strftime("%H:%M:%S")}.' + policy_note)
+            else:
+                self.valid = False
+                prefix = 'Change completed, but refresh failed. ' if outcome['applied'] else ''
+                self.status.set(prefix + (outcome['error'] or 'Unable to load firewall settings.') + ' Refresh before making another change.')
+            self._update_controls(); self.render()
+            if outcome['applied'] and after_success:
+                after_success()
+            if outcome['error'] and operation != 'snapshot':
+                messagebox.showerror('Firewall operation', self.status.get(), parent=self)
+        self.app._job(work, done)
+
+    def refresh(self):
+        self._run('snapshot')
+
+    def restart_as_admin(self):
+        if self.busy or self._pending:
+            return
+        if not messagebox.askyesno('Restart Netversity', 'Restart Netversity with administrator access?\n\nWindows will ask for approval. Current scans and unsaved activity will close after the restart is accepted.', parent=self):
+            return
+        arguments = sys.argv[1:] if getattr(sys, 'frozen', False) else [os.path.abspath(__file__), *sys.argv[1:]]
+        try:
+            launch = ctypes.windll.shell32.ShellExecuteW
+            launch.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                               wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int]
+            launch.restype = ctypes.c_void_p
+            result = launch(None, 'runas', sys.executable, subprocess.list2cmdline(arguments), os.getcwd(), 1)
+            if not result or result <= 32:
+                raise OSError('Administrator restart was cancelled or rejected. The current window remains open.')
+        except OSError as exc:
+            messagebox.showerror('Administrator restart', str(exc), parent=self)
+            return
+        self.app._on_app_close()
+
+    def copy_status(self):
+        summary = (f'Netversity Firewall\nAdministrator: {self.service.admin_check()}\n'
+                   f'Read-only fallback: {self.read_only}\nVerified rules loaded: {len(self.rules) if self.valid else 0}\n'
+                   f'Python: {sys.version.split()[0]}\nStatus: {self.status.get()}')
+        self.clipboard_clear(); self.clipboard_append(summary)
+
+    def _writable(self, rule=None):
+        base = self.valid and not self.busy and not self.read_only and self.service.admin_check()
+        if rule is None:
+            return base and not self._pending
+        key = ('toggle', rule['id'])
+        return base and rule.get('editable', False) and key not in self._pending and key not in self._uncertain
+
+    def _profile_writable(self, name):
+        key = ('profile', name)
+        return (self.valid and not self.busy and not self.read_only and self.service.admin_check()
+                and key not in self._pending and key not in self._uncertain)
+
+    def _queue_switch(self, operation, payload):
+        key = (operation, payload.get('id') if operation == 'toggle' else payload['profile'])
+        if self._closing or key in self._pending or key in self._uncertain or self.busy:
+            return
+        self._pending[key] = True
+        self._audit_changed()
+        self._switch_queue.append((operation, dict(payload), key))
+        self._update_controls()
+        self.status.set(f'Applying {len(self._pending)} change(s). Other switches remain available.')
+        self._pump_switches()
+
+    def _pump_switches(self):
+        # Keep PowerShell process count bounded while accepting independent clicks.
+        while self._switch_queue and self._switch_workers < 2:
+            self._start_switch(*self._switch_queue.pop(0))
+
+    def _start_switch(self, operation, payload, key):
+        self._switch_workers += 1
+        def work():
+            try:
+                result = self.service.request(operation, **payload)
+                change = result.get('change')
+                identifier = 'id' if operation == 'toggle' else 'name'
+                if (not isinstance(change, dict) or change.get(identifier) != key[1]
+                        or type(change.get('enabled')) is not bool
+                        or change['enabled'] != payload['enabled']
+                        or (operation == 'toggle' and not change.get('fingerprint'))):
+                    raise FirewallError('Windows did not verify this change. Refresh before retrying it.')
+                return result, None
+            except Exception as exc:
+                return None, str(exc)
+        def done(outcome):
+            result, error = outcome
+            self._switch_workers -= 1
+            self._pending.pop(key, None)
+            self._audit_changed()
+            if error:
+                # Only the uncertain item is locked; unrelated rows keep working.
+                self._uncertain.add(key)
+                self.status.set(f'{key[1]}: {error}')
+            else:
+                change = result['change']
+                if operation == 'profile':
+                    self.profiles[key[1]].update(change)
+                else:
+                    for rule in self.rules:
+                        if rule['id'] == key[1]:
+                            rule.update(change)
+                            break
+                self.status.set(result.get('message', 'State verified.') +
+                                (f' {len(self._pending)} change(s) pending.' if self._pending else '') +
+                                (f' {len(self._uncertain)} item(s) need Refresh.' if self._uncertain else ''))
+            self._update_controls()
+            self._pump_switches()
+        self.app._job(work, done)
+
+    def toggle_profile(self, name):
+        if not self._profile_writable(name) or name not in self.profiles or type(self.profiles[name].get('enabled')) is not bool:
+            return
+        before = self.profiles[name]['enabled']; target = not before
+        text = f'Turn {name} firewall {"on" if target else "off"}?'
+        if not target:
+            text += '\n\nWindows Firewall will stop filtering traffic for this profile. Its rules remain stored.'
+        if messagebox.askyesno('Change firewall profile', text, parent=self):
+            self._queue_switch('profile', dict(profile=name, expected=before, enabled=target))
+
+    def toggle_rule(self, rule):
+        if self._writable(rule):
+            self._queue_switch('toggle', dict(id=rule['id'], fingerprint=rule['fingerprint'], enabled=not rule['enabled']))
+
+    def delete_rule(self, rule):
+        if self._writable(rule) and messagebox.askyesno('Delete firewall rule',
+                f'Delete this local rule?\n\n{rule["name"]}\n{rule["direction"]} · {rule["action"]}\nID: {rule["id"]}\n\nDeletion cannot be undone from this page.', parent=self):
+            self._run('delete', dict(id=rule['id'], fingerprint=rule['fingerprint']))
+
+    @staticmethod
+    def _joined(values):
+        return ', '.join(str(v) for v in values) if isinstance(values, list) else str(values or 'Any')
+
+    def filtered_rules(self):
+        needle = self.search.get().strip().casefold()
+        result = []
+        for r in self.rules:
+            if self.direction.get() != 'All directions' and r['direction'] != self.direction.get(): continue
+            if self.action.get() != 'All actions' and r['action'] != self.action.get(): continue
+            if needle and needle not in ' '.join(str(r.get(k, '')) for k in ('name', 'program', 'local_ports', 'remote_ports', 'remote_addresses', 'local_addresses', 'id', 'protocol')).casefold(): continue
+            result.append(r)
+        return sorted(result, key=lambda r: (r['name'].casefold(), r['id']))
+
+    def change_page(self, delta):
+        self.page_number = max(0, self.page_number + delta); self.render()
+
+    def render(self):
+        self._row_controls.clear()
+        for widget in self.rows_frame.winfo_children(): widget.destroy()
+        headers = ('NAME / DETAILS', 'DIRECTION', 'ACTION', 'PROGRAM', 'REMOTE IP', 'PORT', 'ENABLED', '')
+        widths = (190, 85, 60, 100, 120, 115, 60, 55)
+        for col, (title, width) in enumerate(zip(headers, widths)):
+            self.rows_frame.columnconfigure(col, weight=1 if col in (0, 3, 4, 5) else 0, minsize=width)
+            tk.Label(self.rows_frame, text=title, anchor='w', bg=FIELD, fg=MUTED, padx=6, pady=10,
+                     font=('Segoe UI', 9)).grid(row=0, column=col, sticky='nsew')
+        filtered = self.filtered_rules()
+        pages = max(1, (len(filtered) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        self.page_number = min(self.page_number, pages - 1)
+        subset = filtered[self.page_number*self.PAGE_SIZE:(self.page_number+1)*self.PAGE_SIZE]
+        for row, rule in enumerate(subset, 1):
+            program = rule.get('program') or 'Any'
+            program = os.path.basename(program) if program != 'Any' else 'Any'
+            protocol = {'6': 'TCP', '17': 'UDP', '256': 'Any'}.get(rule.get('protocol'), rule.get('protocol', 'Any'))
+            ports = f'L: {self._joined(rule.get("local_ports"))}\nR: {self._joined(rule.get("remote_ports"))} / {protocol}'
+            name = rule['name'] + ('\nRead-only' if not rule.get('editable') else '')
+            values = (name, rule['direction'], rule['action'], program, self._joined(rule.get('remote_addresses')), ports)
+            for col, value in enumerate(values):
+                if col == 0:
+                    widget = tk.Button(self.rows_frame, text=value, anchor='w', bg=PANEL, fg=TEXT, relief='flat',
+                                       activebackground=FIELD, activeforeground=TEXT, wraplength=185, justify='left',
+                                       command=lambda r=rule: self.details(r), padx=6, pady=12)
+                else:
+                    widget = tk.Label(self.rows_frame, text=value, anchor='w', bg=PANEL,
+                                      fg=(GOOD if rule['action'] == 'Allow' else BAD) if col == 2 else TEXT,
+                                      wraplength=widths[col]-8, justify='left', padx=6, pady=12)
+                widget.grid(row=row*2-1, column=col, sticky='nsew'); widget.bind('<MouseWheel>', self._wheel)
+            toggle = FirewallSwitch(self.rows_frame, command=lambda r=rule: self.toggle_rule(r))
+            toggle.set(rule['enabled'] if self.valid else None, self._writable(rule)); toggle.grid(row=row*2-1, column=6, padx=5)
+            delete = ttk.Button(self.rows_frame, text='Delete', width=6, command=lambda r=rule: self.delete_rule(r), state='normal' if self._writable(rule) else 'disabled')
+            delete.grid(row=row*2-1, column=7, padx=4)
+            self._row_controls[rule['id']] = (rule, toggle, delete)
+            tk.Frame(self.rows_frame, height=1, bg=LINE).grid(row=row*2, column=0, columnspan=8, sticky='ew')
+        if not subset:
+            empty_text = ('Reading Windows Firewall rules…' if self.busy else
+                          'No matching rules.' if self.valid else self.status.get())
+            tk.Label(self.rows_frame, text=empty_text, wraplength=650, justify='left',
+                     bg=PANEL, fg=MUTED, pady=24).grid(row=1, column=0, columnspan=8)
+        self.count.configure(text=f'{len(filtered)} of {len(self.rules)} rules · Page {self.page_number+1}/{pages}' + (' · stale' if self.loaded and not self.valid else ''))
+        self.previous_button.configure(state='normal' if self.page_number else 'disabled')
+        self.next_button.configure(state='normal' if self.page_number+1 < pages else 'disabled')
+        self.canvas.yview_moveto(0)
+        self._update_row_controls()
+
+    def details(self, rule):
+        dialog = tk.Toplevel(self); dialog.title('Firewall rule details'); dialog.geometry('680x550'); dialog.transient(self.app)
+        text = scrolledtext.ScrolledText(dialog, wrap='word', bg=PANEL, fg=TEXT, padx=15, pady=15)
+        text.pack(fill='both', expand=True)
+        for key, value in rule.items():
+            if key != 'fingerprint': text.insert('end', f'{key.replace("_", " ").title()}: {self._joined(value) if isinstance(value, list) else value}\n\n')
+        text.insert('end', 'Enabled is a rule setting, not proof that traffic is allowed. Profile, policy and other rules also apply.')
+        text.configure(state='disabled')
+
+    def add_rule(self):
+        if self._writable(): FirewallRuleDialog(self)
+
+
+class FirewallRuleDialog(tk.Toplevel):
+    def __init__(self, page):
+        super().__init__(page)
+        self.page = page; self.title('Add firewall rule'); self.configure(bg=BG)
+        self.geometry('680x680'); self.minsize(620, 630); self.transient(page.app)
+        self.values = {key: tk.StringVar(value=default) for key, default in (
+            ('name', ''), ('action', 'Block'), ('direction', 'Outbound'), ('program', ''), ('addresses', ''),
+            ('protocol', 'Any'), ('local_ports', ''), ('remote_ports', ''))}
+        self.profile_vars = {name: tk.BooleanVar(value=name == 'Private') for name in ('Domain', 'Private', 'Public')}
+        frame = ttk.Frame(self, padding=20); frame.pack(fill='both', expand=True); frame.columnconfigure(1, weight=1)
+        fields = (('Rule name', 'name', None), ('Action', 'action', ('Allow', 'Block')),
+                  ('Direction', 'direction', ('Inbound', 'Outbound', 'Both')), ('Application (.exe)', 'program', None),
+                  ('Remote IPs / subnets', 'addresses', None), ('Protocol', 'protocol', ('Any', 'TCP', 'UDP')),
+                  ('Local ports', 'local_ports', None), ('Remote ports', 'remote_ports', None))
+        for row, (caption, key, choices) in enumerate(fields):
+            ttk.Label(frame, text=caption).grid(row=row, column=0, sticky='w', pady=7, padx=(0, 15))
+            widget = ttk.Combobox(frame, textvariable=self.values[key], values=choices, state='readonly') if choices else ttk.Entry(frame, textvariable=self.values[key])
+            widget.grid(row=row, column=1, sticky='ew', pady=7)
+            if key == 'program': ttk.Button(frame, text='Browse', command=self.browse).grid(row=row, column=2, padx=(8, 0))
+        profiles = ttk.Frame(frame); profiles.grid(row=8, column=0, columnspan=3, sticky='w', pady=12)
+        ttk.Label(profiles, text='Apply on:').pack(side='left', padx=(0, 14))
+        for name, var in self.profile_vars.items(): ttk.Checkbutton(profiles, text=name, variable=var).pack(side='left', padx=6)
+        help_text = ('IP examples: 192.0.2.10, 198.51.100.0/24, 2001:db8::1\n'
+                     'Ports: 443 or 8000-8010, separated by commas. Blank means Any.\n'
+                     'Local means this PC; remote means the other device.\n\n'
+                     'An application and IP together restrict the same rule to both. Both directions creates two rules. '
+                     'Allow cannot override a conflicting Block rule. Existing rules are kept.')
+        ttk.Label(frame, text=help_text, style='Muted.TLabel', wraplength=580).grid(row=9, column=0, columnspan=3, sticky='w', pady=12)
+        self.error = tk.StringVar()
+        ttk.Label(frame, textvariable=self.error, foreground=BAD, wraplength=570).grid(row=10, column=0, columnspan=3, sticky='w')
+        actions = ttk.Frame(frame); actions.grid(row=11, column=0, columnspan=3, sticky='e', pady=15)
+        self.save_button = ttk.Button(actions, text='Create rule', style='Accent.TButton', command=self.submit); self.save_button.pack(side='right')
+        ttk.Button(actions, text='Cancel', command=self.destroy).pack(side='right', padx=8)
+        self.bind('<Escape>', lambda e: self.destroy())
+        self.grab_set()
+
+    def browse(self):
+        path = filedialog.askopenfilename(parent=self, title='Choose application', filetypes=[('Windows applications', '*.exe')])
+        if path: self.values['program'].set(path)
+
+    def submit(self):
+        if not self.page._writable():
+            self.error.set('Wait for the firewall operation or refresh the page first.'); return
+        values = {key: var.get() for key, var in self.values.items()}
+        values['profiles'] = [name for name, var in self.profile_vars.items() if var.get()]
+        try: rule = validate_firewall_rule(values)
+        except ValueError as exc: self.error.set(str(exc)); return
+        scope = (f'{rule["action"]} · {rule["direction"]}\nApplication: {rule["program"]}\n'
+                 f'Remote IPs: {", ".join(rule["addresses"])}\nProfiles: {", ".join(rule["profiles"])}\n'
+                 f'Protocol: {rule["protocol"]}\nLocal ports: {", ".join(rule["local_ports"])}\nRemote ports: {", ".join(rule["remote_ports"])}')
+        if not messagebox.askyesno('Create firewall rule', scope + '\n\nApply this rule to Windows Firewall?', parent=self): return
+        # Close after dispatch; errors stay on the page and cannot trigger duplicate retries.
+        self.page._run('create', dict(rule=rule)); self.destroy()
+
+
+# Security Audit v7: collectors are read-only. Actions open existing management interfaces.
+AUDIT_SCRIPTS = {
+'defender': r"""
+$s = Get-MpComputerStatus -ErrorAction Stop
+[ordered]@{mode=[string]$s.AMRunningMode; realtime=$s.RealTimeProtectionEnabled;
+age=if($s.AntivirusSignatureLastUpdated){([DateTime]::UtcNow-$s.AntivirusSignatureLastUpdated.ToUniversalTime()).TotalDays}else{$null};
+updated=if($s.AntivirusSignatureLastUpdated){$s.AntivirusSignatureLastUpdated.ToUniversalTime().ToString('o')}else{$null}}
+""",
+'firewall': r"""
+@(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop | ForEach-Object {
+[ordered]@{name=[string]$_.Name; enabled=[string]$_.Enabled}})
+""",
+'uac': r"""
+Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -ErrorAction Stop |
+Select-Object EnableLUA,ConsentPromptBehaviorAdmin,PromptOnSecureDesktop
+""",
+'accounts': r"""
+$guest=$null; $members=$null; $guestError=$null; $membersError=$null
+try {$guest=@(Get-LocalUser -ErrorAction Stop | Where-Object {$_.SID.Value -match '-501$'} | Select-Object Name,Enabled)}
+catch {$guestError=$_.Exception.Message}
+try {$members=@(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | Select-Object Name,ObjectClass,PrincipalSource)}
+catch {$membersError=$_.Exception.Message}
+@{guest=$guest; members=$members; guest_error=$guestError; members_error=$membersError}
+""",
+'smb': r"""
+$f = @(Get-WindowsOptionalFeature -Online -FeatureName SMB1Protocol* -ErrorAction Stop | Select-Object FeatureName,@{n='State';e={[string]$_.State}})
+$s = Get-SmbServerConfiguration -ErrorAction Stop
+@{features=$f; server=$s.EnableSMB1Protocol}
+""",
+'rdp': r"""
+$r=Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -ErrorAction Stop
+$n=Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -ErrorAction Stop
+$os=Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+@{deny=$r.fDenyTSConnections; nla=$n.UserAuthentication; edition=$os.Caption; service=[string](Get-Service TermService -ErrorAction Stop).Status}
+""",
+'updates': r"""
+$session=New-Object -ComObject Microsoft.Update.Session
+$search=$session.CreateUpdateSearcher()
+$search.CanAutomaticallyUpgradeService=$false
+$search.Online=$true
+$result=$search.Search("IsInstalled=0 and Type='Software'")
+if([int]$result.ResultCode -ne 2){throw "Update detection did not complete successfully (result $($result.ResultCode))."}
+$security=@($result.Updates | Where-Object {
+ @($_.Categories | Where-Object {$_.CategoryID -eq '0fa1201d-4330-4fa8-8ae9-b877473b6441'}).Count -gt 0
+} | ForEach-Object {@{title=$_.Title; hidden=$_.IsHidden; kb=@($_.KBArticleIDs)}})
+@{missing=$security; source='Configured Windows Update / WSUS source'; online=$true}
+""",
+'autoupdate': r"""
+$a=New-Object -ComObject Microsoft.Update.AutoUpdate
+$s=$a.Settings
+$p=Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -ErrorAction SilentlyContinue
+@{level=[int]$s.NotificationLevel; readonly=$s.ReadOnly; required=$s.Required;
+pause=$p.PauseUpdatesExpiryTime; pauseQuality=$p.PausedQualityExpiryTime; pauseFeature=$p.PausedFeatureExpiryTime;
+policy=Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue | Select-Object NoAutoUpdate,AUOptions}
+""",
+'services': r"""
+@(Get-CimInstance Win32_Service -Filter "Name='BFE' OR Name='MpsSvc' OR Name='WinDefend' OR Name='wuauserv'" -ErrorAction Stop |
+Select-Object Name,State,StartMode)
+""",
+'startup': r"""
+$items=@(Get-CimInstance Win32_StartupCommand -ErrorAction Stop)
+$shell=New-Object -ComObject WScript.Shell
+$hosts=@('powershell','pwsh','cmd','rundll32','regsvr32','wscript','cscript','mshta','msiexec','python','pythonw','py','node','java','javaw','dotnet','wsl','bash','conhost','wt')
+@($items | ForEach-Object {
+$c=[Environment]::ExpandEnvironmentVariables([string]$_.Command).Trim()
+$path=$null; $argsText=''; $reason=$null; $candidates=@()
+if($c -match '^"([^"]+)"(.*)$') {
+ $path=$matches[1]; $argsText=$matches[2].Trim()
+} elseif(Test-Path -LiteralPath $c -PathType Leaf -ErrorAction SilentlyContinue) {
+ $path=$c
+} else {
+ # Test each executable-prefix boundary; multiple real matches are ambiguous.
+ foreach($m in [regex]::Matches($c,'(?i)\.(exe|com|lnk)(?=\s|$)')) {
+  $candidate=$c.Substring(0,$m.Index+$m.Length)
+  if([IO.Path]::IsPathRooted($candidate) -and (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction SilentlyContinue)){
+   $candidates+=,@{path=$candidate;rest=$c.Substring($m.Index+$m.Length).Trim()}
+  }
+ }
+ if($candidates.Count -eq 1){$path=$candidates[0].path; $argsText=$candidates[0].rest}
+ elseif($candidates.Count -gt 1){$reason='Ambiguous unquoted executable path.'}
+ else {$reason='Executable path could not be resolved without running the command.'}
+}
+$status='Unresolved'; $coverage=$false
+if($path -and [IO.Path]::IsPathRooted($path) -and (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction SilentlyContinue)){
+ if([IO.Path]::GetExtension($path) -ieq '.lnk'){
+  try {$shortcut=$shell.CreateShortcut($path); $path=$shortcut.TargetPath; $argsText=$shortcut.Arguments}
+  catch {$path=$null; $reason='Shortcut target could not be read.'}
+ }
+ if($path -and [IO.Path]::IsPathRooted($path) -and (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction SilentlyContinue)){
+  try {$status=[string](Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop).Status; $coverage=$status -in @('Valid','NotSigned','HashMismatch','NotTrusted','Incompatible')}
+  catch {$status='Unavailable'; $reason=$_.Exception.Message}
+  if($hosts -contains [IO.Path]::GetFileNameWithoutExtension($path).ToLowerInvariant()){
+   $coverage=$false; $reason='Launcher signature only; script, DLL, arguments or delegated payload have not been verified.'
+  }
+ }
+}
+if(-not $coverage -and -not $reason){$reason='Signature or executable target could not be fully verified.'}
+@{name=$_.Name; command=$c; location=$_.Location; user=$_.User; path=$path; signature=$status; coverage_complete=$coverage; review_reason=$reason}
+})
+"""
+}
+AUDIT_CHECKS = {
+ 'defender': [('realtime','Protection','Defender real-time protection',3,'defender'),
+              ('definitions','Protection','Defender definition age',1,'defender')],
+ 'firewall': [('fw_'+n.lower(),'Firewall',n+' firewall',3,'firewall') for n in ('Domain','Private','Public')],
+ 'uac': [('uac','Windows settings','User Account Control',3,'uac')],
+ 'accounts': [('guest','Accounts','Guest account',1,'accounts'),('admins','Accounts','Administrator membership',0,'accounts')],
+ 'smb': [('smb','Network','SMBv1 components',3,'features')],
+ 'rdp': [('rdp','Network','Remote Desktop',1,'rdp')],
+ 'updates': [('updates','Updates','Missing security updates',3,'updates')],
+ 'autoupdate': [('autoupdate','Updates','Automatic updates',1,'updates')],
+ 'services': [('services','Services','Security service configuration',0,'services')],
+ 'startup': [('startup','Startup','Startup program signatures',1,'startup')]
+}
+
+def audit_pause_state(data, now=None):
+    """Return (active pause, invalid fields); naive timestamps are not silently guessed."""
+    from datetime import timezone
+    now = now or datetime.now(timezone.utc)
+    active, invalid = False, []
+    for key in ('pause', 'pauseQuality', 'pauseFeature'):
+        value = data.get(key)
+        if value in (None, ''): continue
+        try:
+            date = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+            if date.tzinfo is None: raise ValueError('Timezone missing')
+            active = active or date.astimezone(timezone.utc) > now
+        except (ValueError, TypeError, OverflowError):
+            invalid.append(key)
+    return active, invalid
+
+
+def audit_evaluate(provider, data=None, error=None):
+    """Convert observed evidence to findings; no Windows calls or UI side effects."""
+    from datetime import timezone
+    stamp = datetime.now(timezone.utc).isoformat()
+    results = []
+    for ident, category, title, weight, action in AUDIT_CHECKS[provider]:
+        status, message = 'unknown', error or 'Windows did not return sufficient evidence.'
+        coverage_complete = True
+        if not error:
+            try:
+                if provider == 'defender':
+                    mode = str(data.get('mode') or '')
+                    passive = mode.lower() in ('passive mode', 'edr block mode')
+                    if passive:
+                        status, message = 'not-applicable', 'Defender is in '+mode+'. Check the primary antivirus in Windows Security.'
+                    elif ident == 'realtime' and type(data.get('realtime')) is bool:
+                        status = 'good' if data['realtime'] else ('critical' if mode.lower() == 'normal' else 'unknown')
+                        message = 'Real-time protection is '+('on.' if data['realtime'] else 'off. Verify the primary antivirus provider in Windows Security.')
+                    elif ident == 'definitions' and isinstance(data.get('age'), (int,float)) and data['age'] >= 0:
+                        status = 'warning' if data['age'] > 7 else 'good'
+                        message = 'Definitions are %.1f days old. Netversity warns after seven days.' % data['age']
+                elif provider == 'firewall':
+                    matches = [x for x in data if x.get('name','').lower() == ident[3:]]
+                    if len(matches) == 1 and str(matches[0].get('enabled')).lower() in ('true','false'):
+                        enabled = str(matches[0]['enabled']).lower() == 'true'
+                        status, message = ('good','Effective profile is enabled.') if enabled else ('critical','Effective profile is disabled. Review it in Firewall.')
+                elif provider == 'uac':
+                    value = data.get('EnableLUA')
+                    prompt, desktop = data.get('ConsentPromptBehaviorAdmin'), data.get('PromptOnSecureDesktop')
+                    valid_details = type(prompt) is int and prompt in range(6) and type(desktop) is int and desktop in (0,1)
+                    if type(value) is int and value == 0:
+                        status, message = 'critical', 'Configured UAC is disabled.'
+                    elif type(value) is int and value == 1:
+                        weak = (type(prompt) is int and prompt == 0) or (type(desktop) is int and desktop == 0)
+                        coverage_complete = valid_details
+                        status = 'warning' if weak else ('good' if valid_details else 'unknown')
+                        message = 'Configured UAC is enabled.'
+                        if weak: message += ' Elevation prompts or secure desktop are weakened.'
+                        if not valid_details: message += ' Prompt or secure-desktop settings could not be fully verified.'
+                    message += ' Registry configuration may require a restart to take effect.'
+                elif provider == 'accounts':
+                    if ident == 'guest':
+                        guests = data.get('guest') or []
+                        if data.get('guest_error'): message = 'Guest query failed: ' + str(data['guest_error'])
+                        if len(guests) == 1 and type(guests[0].get('Enabled')) is bool:
+                            enabled = guests[0]['Enabled']
+                            status = 'warning' if enabled else 'good'
+                            message = 'Built-in Guest (%s) is %s. Enabled does not imply passwordless access.' % (guests[0]['Name'], 'enabled' if enabled else 'disabled')
+                    elif data.get('members_error'):
+                        message = 'Administrator query failed: ' + str(data['members_error'])
+                    elif isinstance(data.get('members'),list):
+                        status = 'info'
+                        message = '%d direct administrator member(s). Review whether each needs access; groups may contain additional people.' % len(data['members'])
+                elif provider == 'smb':
+                    # Parent/automatic-removal features do not establish protocol availability.
+                    # Require both actual components before reporting a fully disabled state.
+                    features = data.get('features', [])
+                    components = {}
+                    ambiguous = False
+                    relevant_states = []
+                    for feature in features:
+                        name = str(feature.get('FeatureName', '')).casefold()
+                        state = str(feature.get('State', '')).casefold()
+                        if name in ('smb1protocol', 'smb1protocol-client', 'smb1protocol-server'):
+                            relevant_states.append(state)
+                        if name in ('smb1protocol-client', 'smb1protocol-server'):
+                            if name in components:
+                                ambiguous = True
+                            components[name] = state
+                    server = data.get('server')
+                    disabled = {'disabled', 'disabledwithpayloadremoved', 'removed'}
+                    if any('pending' in state for state in relevant_states):
+                        status, message = 'unknown', 'An SMBv1 feature change is pending. Restart and recheck.'
+                    elif ambiguous:
+                        status, message = 'unknown', 'Windows returned duplicate SMBv1 component records. Recheck before drawing a conclusion.'
+                    elif server is True or 'enabled' in components.values():
+                        status, message = 'critical', 'An SMBv1 client/server component or server configuration is enabled. Review whether any legacy dependency requires it.'
+                    elif (len(components) == 2 and all(state in disabled for state in components.values())
+                          and server is False):
+                        status, message = 'good', 'SMBv1 client and server components are disabled or removed, and the server setting is off. Parent and automatic-removal features are not counted as active SMBv1.'
+                    else:
+                        status, message = 'unknown', 'SMBv1 client/server component states or server configuration could not be fully verified.'
+                elif provider == 'rdp':
+                    if data.get('deny') in (0,1):
+                        status = 'warning' if data['deny'] == 0 else 'good'
+                        message = 'Remote Desktop connections are '+('permitted' if data['deny'] == 0 else 'disabled')+'. This does not establish internet reachability.'
+                        if data['deny'] == 0 and data.get('nla') == 0: message += ' Network Level Authentication is disabled.'
+                elif provider == 'updates' and isinstance(data.get('missing'),list):
+                    count = len(data['missing'])
+                    status = 'critical' if count else 'good'
+                    message = '%d applicable security update(s) missing, including hidden updates. Detection used the configured update source.' % count
+                elif provider == 'autoupdate':
+                    policy = data.get('policy') or {}
+                    paused, invalid_dates = audit_pause_state(data)
+                    coverage_complete = not invalid_dates
+                    if policy.get('NoAutoUpdate') == 1 or data.get('level') == 1 or paused:
+                        status, message = 'warning', 'Automatic updating is disabled or paused. Review Windows Update settings.'
+                    elif invalid_dates:
+                        status, message = 'unknown', 'Update pause expiry could not be verified.'
+                    else:
+                        status, message = 'info', 'Reported update notification level: %s. Modern Windows and organization policy can override legacy configuration; review Windows Update.' % data.get('level')
+                    if invalid_dates: message += ' Invalid or timezone-less pause fields: ' + ', '.join(invalid_dates) + '.'
+                elif provider == 'services' and isinstance(data,list) and data:
+                    disabled = [x['Name'] for x in data if x.get('StartMode') == 'Disabled']
+                    status, message = 'info', 'Service states are supporting evidence; stopped/trigger-start does not itself mean protection is off.'
+                    if disabled: message += ' Disabled: '+', '.join(disabled)+'. Review alongside protection findings.'
+                elif provider == 'startup' and isinstance(data,list):
+                    flagged = [x for x in data if x.get('signature') in ('NotSigned','HashMismatch','NotTrusted','Incompatible')]
+                    unresolved = sum(x.get('coverage_complete') is not True for x in data)
+                    coverage_complete = not unresolved
+                    status = 'warning' if flagged else ('unknown' if unresolved else 'good')
+                    message = '%d startup entry(s); %d signature(s) need review; %d entry(s) incompletely verified (including launcher payloads). Scope: accessible Win32_StartupCommand entries, not all persistence mechanisms. Signatures do not prove safety.' % (len(data),len(flagged),unresolved)
+            except (TypeError, ValueError, KeyError, AttributeError):
+                status, message = 'unknown', 'Windows returned incomplete or unexpected evidence.'
+        results.append(dict(id=ident, provider=provider, category=category, title=title, weight=weight,
+                            status=status, message=message, evidence=data, error=error, source=provider,
+                            coverage_complete=coverage_complete and status != 'unknown',
+                            collected_at=stamp, action=action))
+    return results
+
+def audit_score(results, complete):
+    eligible = [x for x in results if x['weight'] and x['status'] not in ('not-applicable','info')]
+    if not complete or not eligible or any(x['status'] not in ('good','warning','critical') or x.get('coverage_complete', True) is not True for x in eligible):
+        return None
+    return round(100 * sum(x['weight'] for x in eligible if x['status']=='good') / sum(x['weight'] for x in eligible))
+
+class SecurityAuditService:
+    def collect(self, provider, cancel):
+        script = r"""
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)
+try {
+$data = & {
+""" + AUDIT_SCRIPTS[provider] + r"""
+}
+@{ok=$true;data=$data} | ConvertTo-Json -Depth 12 -Compress
+} catch {
+@{ok=$false;error=$_.Exception.Message} | ConvertTo-Json -Compress
+}
+"""
+        root = os.environ.get('SystemRoot', r'C:\Windows')
+        native = 'Sysnative' if os.path.exists(os.path.join(root,'Sysnative')) else 'System32'
+        executable = os.path.join(root,native,'WindowsPowerShell','v1.0','powershell.exe')
+        if cancel.is_set(): raise RuntimeError('Cancelled.')
+        proc = subprocess.Popen([executable,'-NoProfile','-NonInteractive','-EncodedCommand',
+                                 base64.b64encode(script.encode('utf-16-le')).decode('ascii')],
+                                stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=_NO_WINDOW_FLAGS)
+        deadline = time.monotonic() + (180 if provider == 'updates' else 60)
+        try:
+            while True:
+                if cancel.is_set(): raise RuntimeError('Cancelled.')
+                if time.monotonic() > deadline: raise RuntimeError('Windows query timed out. Retry this check; no setting was changed.')
+                try:
+                    stdout, stderr = proc.communicate(timeout=0.15)
+                    break
+                except subprocess.TimeoutExpired: pass
+            response = json.loads(stdout.decode('utf-8-sig'))
+            if proc.returncode or response.get('ok') is not True:
+                raise RuntimeError(response.get('error') or stderr.decode('utf-8',errors='replace')[:500])
+            data = response.get('data')
+            if provider in ('firewall','services','startup'):
+                data = [] if data is None else (data if isinstance(data,list) else [data])
+            return data
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
+class SecurityAuditPage(ttk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app = app
+        self.service = SecurityAuditService()
+        self.cancel_event = threading.Event()
+        self.run_id = 0
+        self.running = False
+        self.results = {}
+        self.completed_providers = set()
+        self.expected = set()
+        self._recheck_firewall_on_return = False
+        self._firewall_timer = None
+        self._closed = False
+        self._firewall_revision_at_start = None
+        header = ttk.Frame(self); header.pack(fill='x')
+        ttk.Label(header,text='Security Audit',style='Title.TLabel').pack(side='left')
+        self.run_button = ttk.Button(header,text='Run audit',command=self.start); self.run_button.pack(side='right')
+        if not is_admin():
+            ttk.Button(header,text='Restart as administrator',command=self.app.firewall_page.restart_as_admin).pack(side='right',padx=8)
+        ttk.Label(self,text='Read-only checks of this PC. Findings describe observed configuration, not a guarantee of security.',
+                  style='Muted.TLabel',wraplength=850).pack(anchor='w',pady=(8,4))
+        ttk.Label(self,text='Update detection may contact Windows Update / WSUS. No updates are downloaded or installed.',
+                  style='Muted.TLabel',wraplength=850).pack(anchor='w')
+        toolbar = ttk.Frame(self); toolbar.pack(fill='x',pady=12)
+        self.status = tk.StringVar(value='No audit run yet. Select Run audit to inspect this device.')
+        ttk.Label(toolbar,textvariable=self.status,wraplength=750).pack(side='left',fill='x',expand=True)
+        self.cancel_button=ttk.Button(toolbar,text='Cancel',command=self.cancel,state='disabled'); self.cancel_button.pack(side='right')
+        self.export_button=ttk.Button(toolbar,text='Export JSON',command=self.export,state='disabled'); self.export_button.pack(side='right',padx=8)
+        self.progress=ttk.Progressbar(self,maximum=100); self.progress.pack(fill='x')
+        summary=ttk.Frame(self,style='Panel.TFrame',padding=12); summary.pack(fill='x',pady=12)
+        self.ring=tk.Canvas(summary,width=110,height=110,bg=PANEL,highlightthickness=0); self.ring.pack(side='left')
+        self.summary=tk.StringVar(value='Results will appear here.')
+        ttk.Label(summary,textvariable=self.summary,style='Muted.TLabel',wraplength=720).pack(side='left',padx=20)
+        container=ttk.Frame(self); container.pack(fill='both',expand=True)
+        self.canvas=tk.Canvas(container,bg=BG,highlightthickness=0)
+        scroll=ttk.Scrollbar(container,orient='vertical',command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right',fill='y'); self.canvas.pack(side='left',fill='both',expand=True)
+        self.cards=ttk.Frame(self.canvas)
+        self.window=self.canvas.create_window((0,0),window=self.cards,anchor='nw')
+        self.cards.bind('<Configure>',lambda e:self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+        self.canvas.bind('<Configure>',lambda e:self.canvas.itemconfigure(self.window,width=e.width))
+        self._render()
+
+    def start(self, providers=None):
+        if self.running or self._closed: return
+        targets=list(providers or AUDIT_CHECKS)
+        firewall = getattr(self.app, 'firewall_page', None)
+        pending = firewall.has_pending_work() if firewall and hasattr(firewall, 'has_pending_work') else False
+        if targets == ['firewall'] and pending:
+            self.firewall_changed()
+            return
+        if 'firewall' in targets:
+            self._recheck_firewall_on_return = False
+            self._firewall_revision_at_start = getattr(firewall, 'audit_revision', 0)
+        firewall_busy_at_start = pending
+        self.run_id += 1
+        token=self.run_id
+        self.cancel_event=threading.Event()
+        event=self.cancel_event
+        self.expected=set(targets)
+        self.completed_providers=set()
+        if providers is None: self.results={}
+        else:
+            self.results={k:v for k,v in self.results.items() if v['provider'] not in targets}
+        self.running=True
+        self.run_button.configure(state='disabled')
+        self.cancel_button.configure(state='normal')
+        self.export_button.configure(state='disabled')
+        self.progress['value']=0
+        self.status.set('Running security audit…')
+        self._render()
+        def work():
+            from concurrent.futures import as_completed
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    def collect(name):
+                        try:
+                            if name == 'firewall' and firewall_busy_at_start:
+                                return audit_evaluate(name, error='Firewall changes are pending; automatic recheck will follow.')
+                            return audit_evaluate(name,self.service.collect(name,event))
+                        except Exception as exc: return audit_evaluate(name,error=str(exc))
+                    futures={pool.submit(collect,p):p for p in targets}
+                    for future in as_completed(futures):
+                        if event.is_set():
+                            for f in futures: f.cancel()
+                            break
+                        self.app._post(self._receive,token,futures[future],future.result())
+            finally:
+                self.app._post(self._finish,token,event.is_set())
+        self.app._job(work)
+
+    def _receive(self, token, provider, findings):
+        if token != self.run_id or self.cancel_event.is_set(): return
+        if provider == 'firewall':
+            firewall = getattr(self.app, 'firewall_page', None)
+            changed = (getattr(firewall, 'audit_revision', 0) != self._firewall_revision_at_start)
+            pending = firewall.has_pending_work() if firewall and hasattr(firewall, 'has_pending_work') else False
+            if changed or pending or self._recheck_firewall_on_return:
+                findings = audit_evaluate('firewall', error='Firewall changed during this check; waiting to recheck.')
+                self._recheck_firewall_on_return = True
+        for finding in findings: self.results[finding['id']]=finding
+        self.completed_providers.add(provider)
+        total=sum(len(AUDIT_CHECKS[p]) for p in self.expected)
+        done=sum(len(AUDIT_CHECKS[p]) for p in self.completed_providers)
+        self.progress['value']=100*done/total
+        self.status.set('Running security audit… %d/%d checks completed' % (done,total))
+        self._render()
+
+    def _finish(self, token, cancelled):
+        if token != self.run_id: return
+        self.running=False
+        self.run_button.configure(state='normal')
+        self.cancel_button.configure(state='disabled')
+        self.export_button.configure(state='normal' if self.results else 'disabled')
+        self.status.set('Audit cancelled — partial results retained.' if cancelled else
+                        'Audit completed. Results are timestamped snapshots; use Recheck after changing a setting.')
+        self._render()
+        if cancelled:
+            self._recheck_firewall_on_return = False
+        else:
+            self._schedule_firewall_recheck()
+
+    def cancel(self):
+        self.cancel_event.set()
+        self.cancel_button.configure(state='disabled')
+        self.status.set('Cancelling audit…')
+
+    def close(self):
+        self._closed = True
+        if self._firewall_timer:
+            self.after_cancel(self._firewall_timer); self._firewall_timer = None
+        self.cancel_event.set()
+        self.run_id += 1
+
+    def _render(self):
+        rows=list(self.results.values())
+        complete=len(rows)==sum(map(len,AUDIT_CHECKS.values())) and not self.running and not self.cancel_event.is_set()
+        score=audit_score(rows,complete)
+        self.ring.delete('all')
+        self.ring.create_oval(8,8,102,102,outline=LINE,width=9)
+        if score is not None and score:
+            self.ring.create_arc(8,8,102,102,start=90,extent=-359.9*score/100,style='arc',outline=GOOD if score>=85 else WARN,width=9)
+        self.ring.create_text(55,48,text=str(score) if score is not None else '—',fill=TEXT,font=('Segoe UI',25,'bold'))
+        self.ring.create_text(55,77,text='out of 100' if score is not None else 'unscored',fill=MUTED,font=('Segoe UI',9))
+        counts={s:sum(x['status']==s for x in rows) for s in ('critical','warning','good','unknown','info','not-applicable')}
+        counts['incomplete coverage'] = sum(x.get('coverage_complete') is False for x in rows)
+        self.summary.set('%d/%d checks reported\n%s\nScore: weighted passed checks; unavailable while scored checks are unknown or incomplete.' %
+                         (len(rows),sum(map(len,AUDIT_CHECKS.values())), '   •   '.join('%d %s'%(n,s) for s,n in counts.items() if n)))
+        for widget in self.cards.winfo_children(): widget.destroy()
+        if not rows:
+            ttk.Label(self.cards,text='No results yet.' if not self.running else 'Reading Windows settings…',padding=25).pack()
+        categories=[]
+        for x in rows:
+            if x['category'] not in categories: categories.append(x['category'])
+        for category in categories:
+            ttk.Label(self.cards,text=category.upper(),style='Heading.TLabel').pack(anchor='w',pady=(15,8))
+            for item in [x for x in rows if x['category']==category]:
+                card=ttk.Frame(self.cards,style='Panel.TFrame',padding=14); card.pack(fill='x',pady=5)
+                top=ttk.Frame(card); top.pack(fill='x')
+                color={'good':GOOD,'critical':BAD,'warning':WARN}.get(item['status'],MUTED)
+                ttk.Label(top,text=item['status'].upper(),foreground=color).pack(side='left',padx=(0,12))
+                ttk.Label(top,text=item['title'],font=('Segoe UI',11,'bold')).pack(side='left')
+                ttk.Button(top,text='Recheck',command=lambda p=item['provider']:self.start([p]),state='disabled' if self.running else 'normal').pack(side='right')
+                ttk.Button(top,text='Details',command=lambda x=item:self.details(x)).pack(side='right',padx=6)
+                ttk.Button(top,text='Review / settings',command=lambda a=item['action']:self.action(a)).pack(side='right')
+                label=ttk.Label(card,text=item['message'],wraplength=760,justify='left'); label.pack(anchor='w',pady=(10,2))
+                card.bind('<Configure>',lambda e,l=label:l.configure(wraplength=max(250,e.width-30)))
+                ttk.Label(card,text='Observed '+item['collected_at'],style='Muted.TLabel').pack(anchor='w')
+        def wheel(event):
+            self.canvas.yview_scroll(int(-event.delta/120),'units')
+            return 'break'
+        def bind_tree(widget):
+            widget.bind('<MouseWheel>',wheel)
+            for child in widget.winfo_children(): bind_tree(child)
+        bind_tree(self.cards)
+        self.canvas.bind('<MouseWheel>',wheel)
+
+    def details(self, item):
+        win=tk.Toplevel(self); win.title(item['title']+' — evidence'); win.geometry('750x500')
+        text=scrolledtext.ScrolledText(win,wrap='word'); text.pack(fill='both',expand=True)
+        text.insert('1.0',json.dumps(item,indent=2,ensure_ascii=False)); text.configure(state='disabled')
+
+    def firewall_changed(self):
+        self._recheck_firewall_on_return = True
+        for result in self.results.values():
+            if result['provider'] == 'firewall':
+                result['status'] = 'unknown'
+                result['coverage_complete'] = False
+                result['message'] = 'Firewall changes are pending or recently completed. Waiting to recheck.'
+        self._render()
+        self._schedule_firewall_recheck()
+
+    def _schedule_firewall_recheck(self):
+        if self._closed or not self._recheck_firewall_on_return or self._firewall_timer:
+            return
+        if getattr(self.app, '_current_page', 'Security Audit') != 'Security Audit':
+            return
+        self._firewall_timer = self.after(250, self._try_firewall_recheck)
+
+    def _try_firewall_recheck(self):
+        self._firewall_timer = None
+        if self._closed or not self._recheck_firewall_on_return:
+            return
+        if getattr(self.app, '_current_page', 'Security Audit') != 'Security Audit':
+            return
+        firewall = getattr(self.app, 'firewall_page', None)
+        pending = firewall.has_pending_work() if firewall and hasattr(firewall, 'has_pending_work') else False
+        if self.running or pending:
+            self._schedule_firewall_recheck()
+            return
+        self.start(['firewall'])
+
+    def on_show(self):
+        self._schedule_firewall_recheck()
+
+    def action(self, action):
+        try:
+            if action=='firewall':
+                # Keep the observed finding; it is refreshed with real data when the user returns.
+                self._recheck_firewall_on_return = True
+                self.status.set('Opened Firewall settings. The firewall check re-runs when you return to Security Audit.')
+                self.app._show_page('Firewall')
+                return
+            uris={'defender':'windowsdefender://threat','updates':'ms-settings:windowsupdate',
+                  'rdp':'ms-settings:remotedesktop','startup':'ms-settings:startupapps','accounts':'ms-settings:otherusers'}
+            if action in uris: os.startfile(uris[action]); return
+            commands={'uac':['UserAccountControlSettings.exe'],'features':['OptionalFeatures.exe'],'services':['mmc.exe','services.msc']}
+            subprocess.Popen([os.path.join(os.environ.get('SystemRoot',r'C:\Windows'),'System32',commands[action][0])]+commands[action][1:])
+        except Exception as exc: messagebox.showerror('Cannot open settings',str(exc),parent=self)
+
+    def export(self):
+        path=filedialog.asksaveasfilename(parent=self,defaultextension='.json',initialfile='Netversity-security-audit.json',filetypes=[('JSON report','*.json')])
+        if not path: return
+        rows=list(self.results.values())
+        try:
+            with open(path,'w',encoding='utf-8') as handle:
+                json.dump(dict(schema=2,app_version=APP_VERSION,results=rows,
+                    scoring='Weighted passed checks / assessed scored checks; any unknown or incompletely verified scored check suppresses score.',
+                    score=audit_score(rows,len(rows)==sum(map(len,AUDIT_CHECKS.values())) and not self.cancel_event.is_set())),handle,indent=2,ensure_ascii=False)
+        except OSError as exc: messagebox.showerror('Export failed',str(exc),parent=self)
+
+
 class WiFiGUI(tk.Tk):
     def __init__(self):
         tk.Tk.__init__(self)
@@ -1615,7 +3289,6 @@ class WiFiGUI(tk.Tk):
         self._monitor_engine = None
         self._graph_times, self._graph_dl, self._graph_ul, self._graph_lat = [], [], [], []
         self.http_thread = None; self.server_dir = ''
-        self._nmap_runner = None; self._comp_thread = None
         self._comp_stop_evt = threading.Event()
         self._scan_session = None; self._last_raw_output = ''; self._scan_rows = []
         self.v_verbosity_level = 1
@@ -1629,6 +3302,10 @@ class WiFiGUI(tk.Tk):
         self._build_topology_ui(self.topology_tab)
         self._build_http_ui(self.http_tab)
         self._build_monitor_ui(self.monitor_tab)
+        self.firewall_page = FirewallPage(self.firewall_tab, self)
+        self.firewall_page.pack(fill='both', expand=True)
+        self.audit_page = SecurityAuditPage(self.audit_tab, self)
+        self.audit_page.pack(fill='both', expand=True)
         self._show_page('Networks')
         self._monitor_queues()
         self._job(self._background_status_updater)
@@ -1700,7 +3377,7 @@ class WiFiGUI(tk.Tk):
         ttk.Separator(content).pack(fill='x')
         holder = ttk.Frame(content); holder.pack(fill='both', expand=True)
         holder.rowconfigure(0, weight=1); holder.columnconfigure(0, weight=1)
-        mapping = [('Networks', 'network_tab'), ('Devices', 'topology_tab'), ('Security scans', 'vuln_tab'), ('Diagnostics', 'monitor_tab'), ('File sharing', 'http_tab')]
+        mapping = [('Networks', 'network_tab'), ('Devices', 'topology_tab'), ('Security scans', 'vuln_tab'), ('Firewall', 'firewall_tab'), ('Security Audit', 'audit_tab'), ('Diagnostics', 'monitor_tab'), ('File sharing', 'http_tab')]
         for name, attr in mapping:
             page = ttk.Frame(holder, padding=(22, 16)); page.grid(row=0, column=0, sticky='nsew')
             setattr(self, attr, page); self.pages[name] = page
@@ -1712,7 +3389,12 @@ class WiFiGUI(tk.Tk):
         self.statusbar.pack(side='bottom', fill='x')
 
     def _show_page(self, name):
+        self._current_page = name
         self.pages[name].tkraise()
+        if name == 'Firewall':
+            self.firewall_page.on_show()
+        elif name == 'Security Audit':
+            self.audit_page.on_show()
         for key, button in self.nav_buttons.items(): button.config(style='Selected.Nav.TButton' if key == name else 'Nav.TButton')
 
     def _set_status(self, text):
@@ -2078,7 +3760,7 @@ class WiFiGUI(tk.Tk):
         notebook = ttk.Notebook(parent); notebook.pack(fill='both', expand=True)
         table, graph = ttk.Frame(notebook, padding=8), ttk.Frame(notebook, padding=8)
         notebook.add(table, text='Device list'); notebook.add(graph, text='Network map')
-        self.device_tree = self._tree(table, ('Address', 'Name', 'MAC', 'Vendor estimate', 'OS estimate', 'Review'), (115, 145, 150, 120, 115, 125))
+        self.device_tree = self._tree(table, ('Address', 'Name', 'MAC', 'Vendor estimate', 'OS estimate', 'Review', 'Presence', 'Evidence', 'Last seen'), (115, 145, 150, 120, 115, 125, 130, 220, 165))
         actions = ttk.Frame(table); actions.pack(fill='x', pady=(12, 0))
         ttk.Button(actions, text='Ping selected', command=self._ping_device).pack(side='left')
         ttk.Button(actions, text='Scan selected', command=self._scan_device).pack(side='left', padx=8)
@@ -2105,7 +3787,10 @@ class WiFiGUI(tk.Tk):
         self._alerted_ips.clear()
         while not self.device_queue.empty(): self.device_queue.get_nowait()
         gateway = self.adapter_snapshot.get('Gateway')
-        self.device_engine = TopoEngine(str(network), gateway, self.baseline, interval=30, out_q=self.device_queue)
+        self.device_engine = TopoEngine(str(network), gateway, self.baseline, interval=30, out_q=self.device_queue,
+                                        source_ip=self.adapter_snapshot.get('IPv4'),
+                                        source_mask=self.adapter_snapshot.get('Mask'),
+                                        source_mac=self.adapter_snapshot.get('MAC'))
         self.device_engine.start(); self.device_start.config(text='Refresh now'); self.device_target.config(state='disabled')
         self.device_state.config(text=f'Discovering {network}… Updates every 30 seconds after each sweep.')
 
@@ -2123,12 +3808,12 @@ class WiFiGUI(tk.Tk):
         selected = self.device_tree.selection()
         self.device_tree.delete(*self.device_tree.get_children())
         for n in self.device_nodes:
-            self.device_tree.insert('', 'end', iid=n['ip'], values=(n['ip'], n.get('name') or 'Unnamed', n.get('mac'), n.get('vendor'), n.get('os') or 'Unknown', n.get('status')))
+            self.device_tree.insert('', 'end', iid=n['ip'], values=(n['ip'], n.get('name') or 'Unnamed', n.get('mac'), n.get('vendor'), n.get('os') or 'Unknown', n.get('status'), n.get('presence'), n.get('evidence'), n.get('last_seen')))
             if n['status'] in ('Newly observed', 'Address changed') and n['ip'] not in self._alerted_ips:
                 with (DATA_DIR / 'security_alerts.log').open('a', encoding='utf-8') as f: f.write(f"{datetime.now().isoformat()} {n['ip']} {n['status']} {n.get('mac')}\n")
         self._alerted_ips = {n['ip'] for n in self.device_nodes if n['status'] in ('Newly observed', 'Address changed')}
         if selected and self.device_tree.exists(selected[0]): self.device_tree.selection_set(selected[0])
-        self.device_state.config(text=f"{len(self.device_nodes)} observations · {len(self._alerted_ips)} changes to review · Updated {time.strftime('%H:%M:%S')}")
+        self.device_state.config(text=f"{len(self.device_nodes)} observations · {len(self._alerted_ips)} changes to review · Updated {time.strftime('%H:%M:%S')} · {payload.get('discovery_progress', '')} · {payload.get('discovery_notice', '')}")
         if self.device_canvas:
             graph = nx.Graph(); gateway = payload.get('gateway')
             if gateway: graph.add_node(gateway)
@@ -2146,7 +3831,7 @@ class WiFiGUI(tk.Tk):
     def _save_device_baseline(self):
         if not self.device_nodes or not self.baseline_file: self._set_status('Run discovery before saving a baseline.'); return
         if not messagebox.askyesno('Replace baseline', 'Use the currently responding devices as the baseline for this subnet?', parent=self): return
-        self.baseline = {n['ip']: n.get('mac', 'Unknown') for n in self.device_nodes if n['status'] != 'Missing'}
+        self.baseline = {n['ip']: n.get('mac', 'Unknown') for n in self.device_nodes if n.get('presence') == 'Responding'}
         try:
             self.baseline_file.write_text(json.dumps(self.baseline, indent=2))
             if self.device_engine: self.device_engine.update_baseline(self.baseline); self.device_engine.refresh_now()
@@ -2346,6 +4031,14 @@ class WiFiGUI(tk.Tk):
 
     def _on_app_close(self):
         if self._shutting_down.is_set(): return
+        if self.firewall_page.has_pending_work() and messagebox.askyesno(
+                'Firewall change in progress',
+                'A Windows Firewall change is still being applied.\n\n'
+                'Closing now does not cancel it, but Netversity will not be able to verify the result. '
+                'Wait for it to finish?', default='yes', parent=self):
+            return
+        self.firewall_page.close()
+        self.audit_page.close()
         self._shutting_down.set(); self.auto_scan.set(False); self.logging_active = False
         self.ping_pane._stop_evt.set()
         for engine in (self._monitor_engine, self.device_engine, self.http_thread, self._scan_session):
